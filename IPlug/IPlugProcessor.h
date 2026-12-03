@@ -22,6 +22,7 @@
 #include <vector>
 
 #include "ptrlist.h"
+#include "mutex.h"
 
 #include "IPlugPlatform.h"
 #include "IPlugConstants.h"
@@ -153,7 +154,7 @@ public:
   int GetBlockSize() const { return mBlockSize; }
 
   /** @return Plugin latency (in samples) */
-  int GetLatency() const { return mLatency; }
+  int GetLatency() const { return mLatency.load(std::memory_order_relaxed); }
 
   /** @return The tail size in samples (useful for reverberation plug-ins, that may need to decay after the transport stops or an audio item ends) */
   int GetTailSize() const { return mTailSize; }
@@ -329,16 +330,36 @@ protected:
   sample** GetScratchData(ERoute direction) { return mScratchData[direction].Get(); }
 
 private:
+  struct RetiredLatencyDelay
+  {
+    NChanDelayLine<sample>* delay;
+    uint64_t epoch;
+  };
+  struct BusLayoutDelayState
+  {
+    std::vector<sample> data;
+    int latency = 0;
+    int position = 0;
+  };
+  struct RetiredBusLayoutDelay
+  {
+    BusLayoutDelayState* state;
+    uint64_t epoch;
+  };
   int BusLayoutNumericShape(const BusLayoutConfiguration& candidate) const;
+  void PublishLatencyDelay(int samples);
+  void ReclaimRetiredLatencyDelaysLocked();
   void ResizeBusLayoutDelay();
+  void ReclaimRetiredBusLayoutDelaysLocked();
   void PassThroughBusLayouts(sample** inputs, sample** outputs, int nFrames, bool delay);
   const BusLayoutPolicy* mBusLayoutPolicy = nullptr;
   bool mBusLayoutsValid = false;
   bool mHasActiveBusLayout = false;
   BusLayoutConfiguration mActiveBusLayout;
   std::vector<int> mBusBufferOffsets[2];
-  std::vector<sample> mBusLayoutDelay;
-  int mBusLayoutDelayPosition = 0;
+  std::atomic<BusLayoutDelayState*> mActiveBusLayoutDelay {nullptr};
+  std::atomic<uint64_t> mBusLayoutDelayEpoch {0};
+  std::vector<RetiredBusLayoutDelay> mRetiredBusLayoutDelays;
   /** See EIPlugPluginTypes */
   EIPlugPluginType mPlugType;
   /** \c true if the plug-in accepts MIDI input */
@@ -348,7 +369,7 @@ private:
   /** \c true if the plug-in supports MIDI Polyphonic Expression */
   bool mDoesMPE;
   /** Plug-in latency (in samples) */
-  int mLatency;
+  std::atomic<int> mLatency {0};
   /** Current sample rate (in Hz) */
   double mSampleRate = DEFAULT_SAMPLE_RATE;
   /** Current block size (in samples) */
@@ -367,8 +388,12 @@ private:
   WDL_TypedBuf<sample*> mScratchData[2];
   /* A list of IChannelData structures corresponding to every input/output channel */
   WDL_PtrList<IChannelData<>> mChannelData[2];
-  /** A multi-channel delay line used to delay the bypassed signal when a plug-in with latency is bypassed. */
-  std::unique_ptr<NChanDelayLine<sample>> mLatencyDelay = nullptr;
+  /** Lock-free audio-thread / off-thread swap for the dry bypass delay line. */
+  bool mLatencyDelayInitialized = false;
+  std::atomic<NChanDelayLine<sample>*> mActiveLatencyDelay {nullptr};
+  std::atomic<uint64_t> mLatencyDelayEpoch {0};
+  WDL_Mutex mLatencyDelayRetireMutex; // writer-side only; never acquired on the audio thread
+  std::vector<RetiredLatencyDelay> mRetiredLatencyDelays;
 protected: // protected because it needs to be access by the API classes, and don't want a setter/getter
   /** Contains detailed information about the transport state */
   ITimeInfo mTimeInfo;

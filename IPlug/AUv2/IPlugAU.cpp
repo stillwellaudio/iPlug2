@@ -2176,6 +2176,7 @@ void IPlugAU::SetLatency(int samples)
 
   InformListeners(kAudioUnitProperty_Latency, kAudioUnitScope_Global);
   IPlugProcessor::SetLatency(samples);
+  OnHostLatencyChanged(GetLatency());
 }
 
 bool IPlugAU::SendMidiMsg(const IMidiMsg& msg)

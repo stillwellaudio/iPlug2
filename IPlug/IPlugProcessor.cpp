@@ -80,6 +80,16 @@ IPlugProcessor::~IPlugProcessor()
 {
   TRACE
 
+  delete mActiveLatencyDelay.exchange(nullptr, std::memory_order_acq_rel);
+  for (auto& retired : mRetiredLatencyDelays)
+    delete retired.delay;
+  mRetiredLatencyDelays.clear();
+
+  delete mActiveBusLayoutDelay.exchange(nullptr, std::memory_order_acq_rel);
+  for (auto& retired : mRetiredBusLayoutDelays)
+    delete retired.state;
+  mRetiredBusLayoutDelays.clear();
+
   mChannelData[ERoute::kInput].Empty(true);
   mChannelData[ERoute::kOutput].Empty(true);
   mIOConfigs.Empty(true);
@@ -299,10 +309,11 @@ void IPlugProcessor::SetChannelLabel(ERoute direction, int idx, const char* form
 void IPlugProcessor::SetLatency(int samples)
 {
   if (HasBusLayouts() && samples<0) return;
-  mLatency = samples;
+  const int clamped = samples > 0 ? samples : 0;
+  mLatency.store(clamped, std::memory_order_relaxed);
 
-  if (mLatencyDelay)
-    mLatencyDelay->SetDelayTime(mLatency);
+  if (mLatencyDelayInitialized)
+    PublishLatencyDelay(clamped);
   if (HasBusLayouts()) ResizeBusLayoutDelay();
 }
 
@@ -477,9 +488,48 @@ void IPlugProcessor::InitLatencyDelay()
   if (HasBusLayouts()) { ResizeBusLayoutDelay(); return; }
   if (MaxNChannels(ERoute::kInput))
   {
-    mLatencyDelay = std::unique_ptr<NChanDelayLine<PLUG_SAMPLE_DST>>(new NChanDelayLine<PLUG_SAMPLE_DST>(MaxNChannels(ERoute::kInput), MaxNChannels(ERoute::kOutput)));
-    mLatencyDelay->SetDelayTime(GetLatency());
+    mLatencyDelayInitialized = true;
+    PublishLatencyDelay(GetLatency());
   }
+}
+
+void IPlugProcessor::PublishLatencyDelay(int samples)
+{
+  NChanDelayLine<sample>* next = nullptr;
+  if (samples > 0 && MaxNChannels(ERoute::kInput) > 0)
+  {
+    next = new NChanDelayLine<sample>(MaxNChannels(ERoute::kInput), MaxNChannels(ERoute::kOutput));
+    next->SetDelayTime(samples);
+  }
+
+  WDL_MutexLock lock(&mLatencyDelayRetireMutex);
+  NChanDelayLine<sample>* prev = mActiveLatencyDelay.exchange(next, std::memory_order_seq_cst);
+  const uint64_t epoch = mLatencyDelayEpoch.load(std::memory_order_seq_cst);
+  if (prev)
+  {
+    if ((epoch & 1u) == 0u)
+      delete prev;
+    else
+      mRetiredLatencyDelays.push_back({prev, epoch});
+  }
+  ReclaimRetiredLatencyDelaysLocked();
+}
+
+void IPlugProcessor::ReclaimRetiredLatencyDelaysLocked()
+{
+  if (mRetiredLatencyDelays.empty())
+    return;
+
+  const uint64_t nowEpoch = mLatencyDelayEpoch.load(std::memory_order_acquire);
+  size_t keep = 0;
+  for (size_t i = 0; i < mRetiredLatencyDelays.size(); ++i)
+  {
+    if (nowEpoch != mRetiredLatencyDelays[i].epoch)
+      delete mRetiredLatencyDelays[i].delay;
+    else
+      mRetiredLatencyDelays[keep++] = mRetiredLatencyDelays[i];
+  }
+  mRetiredLatencyDelays.resize(keep);
 }
 
 void IPlugProcessor::AttachBuffers(ERoute direction, int idx, int n, PLUG_SAMPLE_DST** ppData, int)
@@ -528,10 +578,13 @@ void IPlugProcessor::PassThroughBuffers(PLUG_SAMPLE_DST type, int nFrames)
 {
   if (HasBusLayouts())
   { PassThroughBusLayouts(GetScratchData(kInput), GetScratchData(kOutput), nFrames, true); return; }
-  if (mLatency && mLatencyDelay)
-    mLatencyDelay->ProcessBlock(mScratchData[ERoute::kInput].Get(), mScratchData[ERoute::kOutput].Get(), nFrames);
+  mLatencyDelayEpoch.fetch_add(1, std::memory_order_seq_cst);
+  NChanDelayLine<sample>* delay = mActiveLatencyDelay.load(std::memory_order_seq_cst);
+  if (delay && delay->GetDelayTime() > 0)
+    delay->ProcessBlock(mScratchData[ERoute::kInput].Get(), mScratchData[ERoute::kOutput].Get(), nFrames);
   else
     IPlugProcessor::ProcessBlock(mScratchData[ERoute::kInput].Get(), mScratchData[ERoute::kOutput].Get(), nFrames);
+  mLatencyDelayEpoch.fetch_add(1, std::memory_order_release);
 }
 
 void IPlugProcessor::PassThroughBuffers(PLUG_SAMPLE_SRC type, int nFrames)
@@ -693,8 +746,7 @@ bool IPlugProcessor::CommitBusLayout(BusLayoutConfiguration candidate)
   if (mHasActiveBusLayout && mActiveBusLayout == candidate) return true;
   mActiveBusLayout = std::move(candidate);
   mHasActiveBusLayout = true;
-  std::fill(mBusLayoutDelay.begin(), mBusLayoutDelay.end(), sample(0));
-  mBusLayoutDelayPosition = 0;
+  ResizeBusLayoutDelay();
   OnBusLayoutChanged();
   return true;
 }
@@ -761,16 +813,53 @@ bool IPlugProcessor::AttachBusBuffers(ERoute direction, int bus, int count,
 void IPlugProcessor::ResizeBusLayoutDelay()
 {
   const size_t channels = static_cast<size_t>(MaxNChannels(kOutput));
-  const size_t latency = static_cast<size_t>(std::max(0, mLatency));
-  if (latency && channels > mBusLayoutDelay.max_size() / latency) return;
-  mBusLayoutDelay.assign(channels * latency, sample(0));
-  mBusLayoutDelayPosition = 0;
+  const int latencyInt = std::max(0, GetLatency());
+  const size_t latency = static_cast<size_t>(latencyInt);
+  BusLayoutDelayState* next = nullptr;
+  if (latency && channels > 0 && channels <= std::vector<sample>().max_size() / latency)
+  {
+    next = new BusLayoutDelayState();
+    next->data.assign(channels * latency, sample(0));
+    next->latency = latencyInt;
+    next->position = 0;
+  }
+
+  WDL_MutexLock lock(&mLatencyDelayRetireMutex);
+  BusLayoutDelayState* prev = mActiveBusLayoutDelay.exchange(next, std::memory_order_seq_cst);
+  const uint64_t epoch = mBusLayoutDelayEpoch.load(std::memory_order_seq_cst);
+  if (prev)
+  {
+    if ((epoch & 1u) == 0u)
+      delete prev;
+    else
+      mRetiredBusLayoutDelays.push_back({prev, epoch});
+  }
+  ReclaimRetiredBusLayoutDelaysLocked();
+}
+
+void IPlugProcessor::ReclaimRetiredBusLayoutDelaysLocked()
+{
+  if (mRetiredBusLayoutDelays.empty())
+    return;
+
+  const uint64_t nowEpoch = mBusLayoutDelayEpoch.load(std::memory_order_acquire);
+  size_t keep = 0;
+  for (size_t i = 0; i < mRetiredBusLayoutDelays.size(); ++i)
+  {
+    if (nowEpoch != mRetiredBusLayoutDelays[i].epoch)
+      delete mRetiredBusLayoutDelays[i].state;
+    else
+      mRetiredBusLayoutDelays[keep++] = mRetiredBusLayoutDelays[i];
+  }
+  mRetiredBusLayoutDelays.resize(keep);
 }
 
 void IPlugProcessor::PassThroughBusLayouts(sample** inputs, sample** outputs, int nFrames, bool delay)
 {
   if (!mHasActiveBusLayout || nFrames <= 0 || nFrames > GetBlockSize()) return;
-  const bool delayed = delay && mLatency > 0 && !mBusLayoutDelay.empty();
+  mBusLayoutDelayEpoch.fetch_add(1, std::memory_order_seq_cst);
+  BusLayoutDelayState* delayState = delay ? mActiveBusLayoutDelay.load(std::memory_order_seq_cst) : nullptr;
+  const bool delayed = delayState && delayState->latency > 0 && !delayState->data.empty();
   for (int frame=0; frame<nFrames; ++frame)
   {
     for (size_t b=0; b<mBusBufferOffsets[kOutput].size(); ++b)
@@ -787,13 +876,14 @@ void IPlugProcessor::PassThroughBusLayouts(sample** inputs, sample** outputs, in
         const sample input = routed ? inputs[inOffset+c][frame] : sample(0);
         if (delayed)
         {
-          const size_t position = static_cast<size_t>(flat) * mLatency + mBusLayoutDelayPosition;
-          outputs[flat][frame] = mBusLayoutDelay[position];
-          mBusLayoutDelay[position] = input;
+          const size_t position = static_cast<size_t>(flat) * static_cast<size_t>(delayState->latency) + static_cast<size_t>(delayState->position);
+          outputs[flat][frame] = delayState->data[position];
+          delayState->data[position] = input;
         }
         else outputs[flat][frame] = input;
       }
     }
-    if (delayed && ++mBusLayoutDelayPosition == mLatency) mBusLayoutDelayPosition = 0;
+    if (delayed && ++delayState->position == delayState->latency) delayState->position = 0;
   }
+  mBusLayoutDelayEpoch.fetch_add(1, std::memory_order_release);
 }

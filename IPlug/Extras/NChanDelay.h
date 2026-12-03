@@ -36,6 +36,8 @@ public:
     memset(mBuffer.Get(), 0, mNInChans * mDTSamples * sizeof(T));
   }
 
+  int GetDelayTime() const { return static_cast<int>(mDTSamples); }
+
   void ProcessBlock(T** inputs, T** outputs, int nFrames)
   {
     T* buffer = mBuffer.Get();

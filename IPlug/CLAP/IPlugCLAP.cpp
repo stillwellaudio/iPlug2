@@ -281,6 +281,8 @@ bool IPlugCLAP::activate(double sampleRate, uint32_t minFrameCount, uint32_t max
 
     if (changed && GetClapHost().canUseLatency())
       GetClapHost().latencyChanged();
+    if (changed)
+      OnHostLatencyChanged(GetLatency());
   }
 
   return true;

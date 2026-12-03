@@ -274,6 +274,7 @@ void IPlugVST2::SetLatency(int samples)
   mAEffect.initialDelay = samples;
   IPlugProcessor::SetLatency(samples);
   mHostCallback(&mAEffect, audioMasterIOChanged, 0, 0, 0, 0.0f);
+  OnHostLatencyChanged(GetLatency());
 }
 
 bool IPlugVST2::SendVSTEvent(VstEvent& event)

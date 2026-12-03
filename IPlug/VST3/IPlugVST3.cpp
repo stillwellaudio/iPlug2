@@ -281,4 +281,6 @@ void IPlugVST3::SetLatency(int latency)
       handler->restartComponent(kLatencyChanged);
     }
   }
+
+  OnHostLatencyChanged(GetLatency());
 }
