@@ -30,9 +30,6 @@
 #include "modules/skunicode/include/SkUnicode_icu.h"
 #endif
 
-#if defined OS_LINUX
-#include "include/ports/SkFontMgr_fontconfig.h"
-#endif
 #pragma warning( pop )
 #include "include/gpu/ganesh/SkSurfaceGanesh.h"
 #include "include/gpu/GrBackendSurface.h"
@@ -83,6 +80,8 @@
   #elif defined OS_WIN
     #include "include/gpu/ganesh/gl/win/GrGLMakeWinInterface.h"
     #pragma comment(lib, "opengl32.lib")
+  #elif defined OS_LINUX
+    #include <glad/glad.h>
   #endif
 
 #endif
