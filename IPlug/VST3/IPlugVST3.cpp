@@ -17,6 +17,9 @@
 #include "pluginterfaces/vst/ivstmidicontrollers.h"
 
 #include "IPlugVST3.h"
+#if defined OS_LINUX && defined WEBVIEW_EDITOR_DELEGATE
+extern "C" void IPlugLinuxWebViewPump();
+#endif
 
 using namespace iplug;
 using namespace Steinberg;
@@ -32,10 +35,40 @@ IPlugVST3::IPlugVST3(const InstanceInfo& info, const Config& config)
 , IPlugVST3ControllerBase(parameters)
 , mView(nullptr)
 {
+#ifdef ARA_API
+  processContextRequirements.needTransportState();
+  processContextRequirements.needProjectTimeMusic();
+  processContextRequirements.needTempo();
+  processContextRequirements.needTimeSignature();
+  processContextRequirements.needContinousTimeSamples();
+#endif
+
+#ifndef OS_LINUX
   CreateTimer();
+#endif
 }
 
-IPlugVST3::~IPlugVST3() {}
+IPlugVST3::~IPlugVST3()
+{
+#ifdef OS_LINUX
+  if (mLinuxIdleTimer)
+    mLinuxIdleTimer->Stop();
+#endif
+}
+
+#ifdef OS_LINUX
+bool IPlugVST3::EnsureLinuxIdleTimer(FUnknown* context)
+{
+  if (!mLinuxIdleTimer)
+    mLinuxIdleTimer = owned(new IPlugVST3Timer([this] {
+      OnTimer();
+#if defined WEBVIEW_EDITOR_DELEGATE
+      IPlugLinuxWebViewPump();
+#endif
+    }));
+  return mLinuxIdleTimer->Start(context);
+}
+#endif
 
 #pragma mark AudioEffect overrides
 
@@ -53,6 +86,9 @@ tresult PLUGIN_API IPlugVST3::initialize(FUnknown* context)
     if (!IPlugVST3ProcessorBase::Initialize(this)) return kResultFalse;
     IPlugVST3ControllerBase::Initialize(this, IsInstrument(), DoesMIDIIn());
 
+#ifdef OS_LINUX
+    EnsureLinuxIdleTimer(context);
+#endif
     IPlugVST3GetHost(this, context);
     OnHostIdentified();
     OnParamReset(kReset);
@@ -68,6 +104,10 @@ tresult PLUGIN_API IPlugVST3::terminate()
   TRACE
 
   ResetLayoutNativeBuses();
+#ifdef OS_LINUX
+  if (mLinuxIdleTimer)
+    mLinuxIdleTimer->Stop();
+#endif
   return SingleComponentEffect::terminate();
 }
 
@@ -117,6 +157,29 @@ tresult PLUGIN_API IPlugVST3::process(ProcessData& data)
   TRACE
 
   if (HasBusLayouts() && !ValidBusLayoutProcess(data,processSetup)) return kInvalidArgument;
+#ifdef ARA_API
+  if (GetARAPlaybackRenderer() != nullptr)
+  {
+    if (!mARAInputsSilenced)
+    {
+      ZeroScratchBuffers();
+      mARAInputsSilenced = true;
+    }
+
+    // ARA playback renderers ignore their inputs, so present them to the plug-in as disconnected.
+    // This is re-applied every block (it only re-points a few channel pointers) because
+    // setupProcessing() can resize the scratch buffers, which would leave the input pointers
+    // set by a one-off call dangling.
+    SetChannelConnections(ERoute::kInput, 0, MaxNChannels(ERoute::kInput), false);
+
+    ProcessData araData = data; // shallow copy, the host owns data
+    araData.numInputs = 0;
+    araData.inputs = nullptr;
+
+    Process(araData, processSetup, audioInputs, audioOutputs, mMidiMsgsFromEditor, mMidiMsgsFromProcessor, mSysExDataFromEditor, mSysexBuf);
+    return kResultOk;
+  }
+#endif
   Process(data, processSetup, audioInputs, audioOutputs, mMidiMsgsFromEditor, mMidiMsgsFromProcessor, mSysExDataFromEditor, mSysexBuf);
   return kResultOk;
 }
@@ -203,6 +266,47 @@ Steinberg::tresult PLUGIN_API IPlugVST3::setChannelContextInfos(Steinberg::Vst::
   return IPlugVST3ControllerBase::SetChannelContextInfos(pList) ? kResultTrue : kResultFalse;
 }
 
+#ifdef ARA_API
+#pragma mark ARA UI notifications
+
+void IPlugVST3::OnUIOpen()
+{
+  IPlugAPIBase::OnUIOpen();
+
+  if (auto* pEditorView = GetARAEditorView())
+    pEditorView->setEditorOpen(true);
+}
+
+void IPlugVST3::OnUIClose()
+{
+  if (auto* pEditorView = GetARAEditorView())
+    pEditorView->setEditorOpen(false);
+
+  IPlugAPIBase::OnUIClose();
+}
+
+#pragma mark ARA::IPlugInEntryPoint overrides
+
+const ARA::ARAFactory* PLUGIN_API IPlugVST3::getFactory()
+{
+  return GetIPlugARAFactory();
+}
+
+const ARA::ARAPlugInExtensionInstance* PLUGIN_API IPlugVST3::bindToDocumentController(ARA::ARADocumentControllerRef)
+{
+  // Deprecated since ARA 2.0 and only used by ARA 1 hosts. The ARA Library's factory does not
+  // advertise ARA 1 support (ARA_SUPPORT_VERSION_1 is not defined), so a conforming host always
+  // binds via bindToDocumentControllerWithRoles().
+  DBGMSG("IPlugVST3: ignoring ARA 1 bindToDocumentController() - the host must bind via IPlugInEntryPoint2\n");
+  return nullptr;
+}
+
+const ARA::ARAPlugInExtensionInstance* PLUGIN_API IPlugVST3::bindToDocumentControllerWithRoles(ARA::ARADocumentControllerRef documentControllerRef, ARA::ARAPlugInInstanceRoleFlags knownRoles, ARA::ARAPlugInInstanceRoleFlags assignedRoles)
+{
+  return mARAPlugInExtension.bindToARA(documentControllerRef, knownRoles, assignedRoles);
+}
+#endif
+
 #pragma mark IPlugAPIBase overrides
 
 void IPlugVST3::BeginInformHostOfParamChange(int idx)
@@ -225,8 +329,7 @@ void IPlugVST3::EndInformHostOfParamChange(int idx)
 
 void IPlugVST3::InformHostOfParameterDetailsChange()
 {
-  FUnknownPtr<IComponentHandler> handler(componentHandler);
-  handler->restartComponent(kParamTitlesChanged);
+  IPlugVST3ControllerBase::UpdateParameterDetails(this, componentHandler);
 }
 
 bool IPlugVST3::EditorResize(int viewWidth, int viewHeight)

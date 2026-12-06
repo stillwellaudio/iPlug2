@@ -15,12 +15,12 @@
  * @{
  */
 
-#include <codecvt>
 #include <string>
 #include <memory>
 
 #include "mutex.h"
 #include "wdlstring.h"
+#include "wdlutf8.h"
 #include "wdlendian.h"
 #include "ptrlist.h"
 #include "heapbuf.h"
@@ -73,6 +73,9 @@
 #elif defined OS_WIN
   #include "wingdi.h"
   #define FONT_DESCRIPTOR_TYPE HFONT
+#elif defined OS_LINUX
+  // Linux uses a path string to locate fonts (resolved via Fontconfig)
+  #define FONT_DESCRIPTOR_TYPE WDL_String*
 #elif defined OS_WEB
   #define FONT_DESCRIPTOR_TYPE std::pair<WDL_String, WDL_String>*
 #elif defined OS_LINUX
@@ -165,6 +168,7 @@ class IFontInfo
 public:
   IFontInfo(const void* data, uint32_t dataSize, uint32_t faceIdx)
   : mData(reinterpret_cast<const unsigned char*>(data))
+  , mDataSize(dataSize)
   {
     if (mData)
       FindFace(faceIdx);
@@ -214,20 +218,28 @@ private:
     
   enum class EStringID { Mac, Windows };
     
+  bool InBounds(uint32_t loc, uint32_t size) const
+  {
+    return loc <= mDataSize && size <= mDataSize - loc;
+  }
+  
   bool MatchTag(uint32_t loc, const char* tag)
   {
-    return mData[loc+0] == tag[0] && mData[loc+1] == tag[1] && mData[loc+2] == tag[2] && mData[loc+3] == tag[3];
+    return InBounds(loc, 4) && mData[loc+0] == tag[0] && mData[loc+1] == tag[1] && mData[loc+2] == tag[2] && mData[loc+3] == tag[3];
   }
   
   uint32_t LocateTable(const char *tag)
   {
-    uint16_t numTables = GetUInt16(4);
+    uint16_t numTables = GetUInt16(mFaceLocation + 4);
     
     for (uint16_t i = 0; i < numTables; ++i)
     {
-      uint32_t tableLocation = 12 + (16 * i);
+      uint32_t tableLocation = mFaceLocation + 12 + (16 * i);
       if (MatchTag(tableLocation, tag))
-        return GetUInt32(tableLocation + 8);
+      {
+        uint32_t location = GetUInt32(tableLocation + 8);
+        return InBounds(location, GetUInt32(tableLocation + 12)) ? location : 0;
+      }
     }
     
     return 0;
@@ -277,26 +289,38 @@ private:
         {
           case EStringID::Windows:
           {
-            WDL_TypedBuf<char> utf8;
             WDL_TypedBuf<char16_t> utf16;
-            utf8.Resize((length * 3) / 2);
             utf16.Resize(length / sizeof(char16_t));
-            
-            for (int j = 0; j < length; j++)
+
+            for (int j = 0; j < utf16.GetSize(); j++)
               utf16.Get()[j] = GetUInt16(mNameLocation + stringLocation + j * 2);
-            
-            std::codecvt_utf8_utf16<char16_t> conv;
-            const char16_t *a;
-            char *b;
-            mbstate_t mbs;
-            memset(&mbs, 0, sizeof(mbs));
-            conv.out(mbs, utf16.Get(), utf16.Get() + utf16.GetSize(), a, utf8.Get(), utf8.Get() + utf8.GetSize(), b);
-            
-            return WDL_String(utf8.Get(), (int) (b - utf8.Get()));
+
+            // Convert UTF-16 to UTF-8 using WDL
+            std::string utf8Result;
+            for (int i = 0; i < utf16.GetSize(); i++)
+            {
+              int ch = utf16.Get()[i];
+              // Handle surrogate pairs
+              if (ch >= 0xD800 && ch <= 0xDBFF && i + 1 < utf16.GetSize())
+              {
+                int low = utf16.Get()[i + 1];
+                if (low >= 0xDC00 && low <= 0xDFFF)
+                {
+                  ch = 0x10000 + ((ch - 0xD800) << 10) + (low - 0xDC00);
+                  i++;
+                }
+              }
+              char buf[5];
+              int len = WDL_MakeUTFChar(buf, ch, sizeof(buf));
+              utf8Result.append(buf, len);
+            }
+            return WDL_String(utf8Result.c_str());
           }
             
           case EStringID::Mac:
-             return WDL_String((const char*)(mData + mNameLocation + stringLocation), length);
+            if (!InBounds(mNameLocation + stringLocation, length))
+              return WDL_String();
+            return WDL_String((const char*)(mData + mNameLocation + stringLocation), length);
         }
       }
     }
@@ -319,8 +343,12 @@ private:
       {
         if (faceIdx < GetSInt32(8))
         {
-          mData += GetUInt32(12 + faceIdx * 4);
-          return;
+          uint32_t faceLocation = GetUInt32(12 + faceIdx * 4);
+          if (InBounds(faceLocation, 0))
+          {
+            mFaceLocation = faceLocation;
+            return;
+          }
         }
       }
     }
@@ -342,20 +370,22 @@ private:
   }
   
 #if defined WDL_LITTLE_ENDIAN
-  uint16_t GetUInt16(uint32_t loc) { return (((uint16_t)mData[loc + 0]) << 8) | (uint16_t)mData[loc + 1]; }
-  int16_t GetSInt16(uint32_t loc) { return (((uint16_t)mData[loc + 0]) << 8) | (uint16_t)mData[loc + 1]; }
+  uint16_t GetUInt16(uint32_t loc) { return InBounds(loc, 2) ? (((uint16_t)mData[loc + 0]) << 8) | (uint16_t)mData[loc + 1] : 0; }
+  int16_t GetSInt16(uint32_t loc) { return GetUInt16(loc); }
   uint32_t GetUInt32(uint32_t loc) { return (((uint32_t)GetUInt16(loc + 0)) << 16) | (uint32_t)GetUInt16(loc + 2); }
   int32_t GetSInt32(uint32_t loc) { return (((uint32_t)GetUInt16(loc + 0)) << 16) | (uint32_t)GetUInt16(loc + 2); }
 #else
-  uint16_t GetUInt16(uint32_t loc) { return (((uint16_t)mData[loc + 1]) << 8) | (uint16_t)mData[loc + 0]; }
-  int16_t GetSInt16(uint32_t loc) { return (((uint16_t)mData[loc + 1]) << 8) | (uint16_t)mData[loc + 0]; }
+  uint16_t GetUInt16(uint32_t loc) { return InBounds(loc, 2) ? (((uint16_t)mData[loc + 1]) << 8) | (uint16_t)mData[loc + 0] : 0; }
+  int16_t GetSInt16(uint32_t loc) { return GetUInt16(loc); }
   uint32_t GetUInt32(uint32_t loc) { return (((uint32_t)GetUInt16(loc + 2)) << 16) | (uint32_t)GetUInt16(loc + 0); }
   int32_t GetSInt32(uint32_t loc) { return (((uint32_t)GetUInt16(loc + 2)) << 16) | (uint32_t)GetUInt16(loc + 0); }
 #endif
   
 private:
   const unsigned char* mData;
+  uint32_t mDataSize;
   
+  uint32_t mFaceLocation = 0; // the face's table directory: table locations are relative to the start of the data
   uint32_t mHeadLocation = 0;
   uint32_t mNameLocation = 0;
   uint32_t mHheaLocation = 0;
@@ -412,7 +442,7 @@ private:
 /** IFontDataPtr is a managed pointer for transferring the ownership of font data */
 using IFontDataPtr = std::unique_ptr<IFontData>;
 
-/** \todo */
+/** Base class for platform-specific font implementations */
 class PlatformFont
 {
 public:
@@ -526,7 +556,7 @@ public:
   StaticStorage& operator=(const StaticStorage&) = delete;
     
 private:
-  /** \todo */
+  /** Internal structure for storing cached data with a string key and scale factor */
   struct DataKey
   {
     // N.B. - hashID is not guaranteed to be unique
@@ -536,19 +566,19 @@ private:
     std::unique_ptr<T> data;
   };
   
-  /** \todo 
-   * @param str \todo
-   * @return size_t \todo */
+  /** Computes a hash value for a string key
+   * @param str The string to hash
+   * @return The hash value */
   size_t Hash(const char* str)
   {
     std::string string(str);
     return std::hash<std::string>()(string);
   }
 
-  /** \todo 
-   * @param str \todo
-   * @param scale \todo
-   * @return T* \todo */
+  /** Finds cached data by name and scale
+   * @param str The key string to search for
+   * @param scale The scale factor to match
+   * @return Pointer to the cached data, or nullptr if not found */
   T* Find(const char* str, double scale = 1.)
   {
     WDL_String cacheName(str);
@@ -568,10 +598,10 @@ private:
     return nullptr;
   }
 
-  /** \todo 
-   * @param pData \todo
-   * @param str \todo
-   * @param scale \todo scale where 2x = retina, omit if not needed */
+  /** Adds data to the cache
+   * @param pData Pointer to the data to cache (takes ownership)
+   * @param str The key string to associate with the data
+   * @param scale The scale factor (e.g. 2.0 for retina) */
   void Add(T* pData, const char* str, double scale = 1.)
   {
     DataKey* pKey = mDatas.Add(new DataKey);
@@ -587,7 +617,8 @@ private:
     //DBGMSG("adding %s to the static storage at %.1fx the original scale\n", str, scale);
   }
 
-  /** \todo @param pData \todo */
+  /** Removes data from the cache
+   * @param pData Pointer to the data to remove */
   void Remove(T* pData)
   {
     for (int i = 0; i < mDatas.GetSize(); ++i)
@@ -600,19 +631,19 @@ private:
     }
   }
 
-  /** \todo  */
+  /** Clears all cached data */
   void Clear()
   {
     mDatas.Empty(true);
   };
 
-  /** \todo  */
+  /** Increments the reference count for this storage */
   void Retain()
   {
     mCount++;
   }
   
-  /** \todo  */
+  /** Decrements the reference count, clearing the cache when it reaches zero */
   void Release()
   {
     if (--mCount == 0)

@@ -1,17 +1,7 @@
 cmake_minimum_required(VERSION 3.20)
-project(IPlugVST3RunLoopTests LANGUAGES CXX)
+project(IPlugVST3LinuxHostTests LANGUAGES CXX)
 enable_testing()
 set(VST3_SDK "${CMAKE_CURRENT_SOURCE_DIR}/../../../VST3_SDK" CACHE PATH "VST3 SDK root")
-add_executable(iplug-vst3-runloop-test IPlugVST3RunLoopTest.cpp
-  ${VST3_SDK}/pluginterfaces/base/funknown.cpp
-  ${VST3_SDK}/pluginterfaces/base/coreiids.cpp
-  ${VST3_SDK}/public.sdk/source/common/commoniids.cpp)
-target_compile_features(iplug-vst3-runloop-test PRIVATE cxx_std_17)
-target_compile_definitions(iplug-vst3-runloop-test PRIVATE RELEASE)
-target_compile_options(iplug-vst3-runloop-test PRIVATE -UNDEBUG)
-target_include_directories(iplug-vst3-runloop-test PRIVATE ../.. ${VST3_SDK})
-target_link_libraries(iplug-vst3-runloop-test PRIVATE pthread)
-add_test(NAME iplug-vst3-runloop COMMAND iplug-vst3-runloop-test)
 
 if(UNIX AND NOT APPLE)
   find_package(X11 REQUIRED)

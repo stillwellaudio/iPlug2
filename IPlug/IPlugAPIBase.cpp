@@ -66,14 +66,14 @@ void IPlugAPIBase::OnHostRequestingImportantParameters(int count, WDL_TypedBuf<i
 
 void IPlugAPIBase::CreateTimer()
 {
-  mTimer = std::unique_ptr<Timer>(Timer::Create(std::bind(&IPlugAPIBase::OnTimer, this, std::placeholders::_1), IDLE_TIMER_RATE));
+  mTimer = std::unique_ptr<Timer>(Timer::Create([this](Timer&) { OnTimer(); }, IDLE_TIMER_RATE));
 }
 
 bool IPlugAPIBase::CompareState(const uint8_t* pIncomingState, int startPos) const
 {
   bool isEqual = true;
   
-  const double* data = (const double*) pIncomingState + startPos;
+  const double* data = (const double*) (pIncomingState + startPos);
   
   // dirty hack here because protools treats param values as 32 bit int and in IPlug they are 64bit float
   // if we memcmp() the incoming state with the current they may have tiny differences due to the quantization
@@ -92,8 +92,13 @@ bool IPlugAPIBase::EditorResizeFromUI(int viewWidth, int viewHeight, bool needsP
 {  
   if (needsPlatformResize)
     return EditorResize(viewWidth, viewHeight);
-  else
-    return true;
+
+#ifdef OS_LINUX
+  // Keep mEditorWidth/mEditorHeight in sync so that VST3 getSize()
+  // reports the actual window size after host-driven resizes.
+  SetEditorSize(viewWidth, viewHeight);
+#endif
+  return true;
 }
 
 #pragma mark -
@@ -139,45 +144,29 @@ void IPlugAPIBase::SendParameterValueFromAPI(int paramIdx, double value, bool no
   mParamChangeFromProcessor.PushFromArgs(paramIdx, value);
 }
 
-#if defined OS_LINUX
-void IPlugAPIBase::SuspendBackgroundTimer()
+void IPlugAPIBase::OnTimer()
 {
-  if (mTimer) mTimer->Stop();
-  mTimer.reset();
-}
-#endif
-
-#if defined OS_LINUX && (defined VST3_API || defined VST3C_API)
-void IPlugAPIBase::OnTimer(Timer& t) { OnHostIdle(); }
-
-void IPlugAPIBase::OnHostIdle()
-#else
-void IPlugAPIBase::OnTimer(Timer& t)
-#endif
-{
-  if(HasUI())
-  {
 // VST3 ********************************************************************************
 #if defined VST3P_API || defined VST3_API
-    while (mMidiMsgsFromProcessor.ElementsAvailable())
-    {
-      IMidiMsg msg;
-      mMidiMsgsFromProcessor.Pop(msg);
+  while (mMidiMsgsFromProcessor.ElementsAvailable())
+  {
+    IMidiMsg msg;
+    mMidiMsgsFromProcessor.Pop(msg);
 #ifdef VST3P_API // distributed
-      TransmitMidiMsgFromProcessor(msg);
+    TransmitMidiMsgFromProcessor(msg);
 #else
-      SendMidiMsgFromDelegate(msg);
+    SendMidiMsgFromDelegate(msg);
 #endif
-    }
+  }
 
-    while (mSysExDataFromProcessor.ElementsAvailable())
-    {
-      SysExData msg;
-      mSysExDataFromProcessor.Pop(msg);
+  while (mSysExDataFromProcessor.ElementsAvailable())
+  {
+    SysExData msg;
+    mSysExDataFromProcessor.Pop(msg);
 #ifdef VST3P_API // distributed
-      TransmitSysExDataFromProcessor(msg);
+    TransmitSysExDataFromProcessor(msg);
 #else
-      SendSysexMsgFromDelegate({msg.mOffset, msg.mData, msg.mSize});
+    SendSysexMsgFromDelegate({msg.mOffset, msg.mData, msg.mSize});
 #endif
     }
 // !VST3 ******************************************************************************
@@ -203,7 +192,6 @@ void IPlugAPIBase::OnTimer(Timer& t)
       SendSysexMsgFromDelegate({msg.mOffset, msg.mData, msg.mSize});
     }
 #endif
-  }
   
   OnIdle();
 }

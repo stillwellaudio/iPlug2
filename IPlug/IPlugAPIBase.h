@@ -191,12 +191,6 @@ public:
 
   /** Called by the API class to create the timer that pumps the parameter/message queues */
   void CreateTimer();
-#if defined OS_LINUX
-  void SuspendBackgroundTimer();
-#endif
-#if defined OS_LINUX && (defined VST3_API || defined VST3C_API)
-  void OnHostIdle();
-#endif
   
 private:
   /** Implementations call into the APIs resize hooks
@@ -217,13 +211,15 @@ private:
   virtual void InformHostOfParamChange(int paramIdx, double normalizedValue) {}
   
   //DISTRIBUTED ONLY (Currently only VST3)
-  /** \todo */
+  /** Transmits a MIDI message from processor to controller in distributed architectures
+   * @param msg The MIDI message to transmit */
   virtual void TransmitMidiMsgFromProcessor(const IMidiMsg& msg) {}
-  
-  /** \todo */
+
+  /** Transmits SysEx data from processor to controller in distributed architectures
+   * @param data The SysEx data to transmit */
   virtual void TransmitSysExDataFromProcessor(const SysExData& data) {}
 
-  void OnTimer(Timer& t);
+  void OnTimer();
 
   friend class IPlugAPP;
   friend class IPlugAAX;
@@ -236,6 +232,8 @@ private:
   friend class IPlugVST3Processor;
   friend class IPlugWAM;
   friend class IPlugWEB;
+  friend class IPlugWasmDSP;
+  friend class IPlugTestAPI; // Tests/Automated headless test harness
 
 private:
   WDL_String mParamDisplayStr;

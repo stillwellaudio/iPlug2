@@ -18,11 +18,20 @@
 #include "IPlugPluginBase.h"
 #include "plugin.hxx"
 #include "host-proxy.hxx"
+#if defined OS_LINUX && defined WEBVIEW_EDITOR_DELEGATE
+extern "C" void IPlugLinuxWebViewPump();
+#endif
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+#include "IGraphicsLinux.h"
+#endif
 
 // TODO - respond to situations in which parameters can't be pushed (search try_push)
 // Keep in the queue or discard?? - up to us?
 
 using namespace iplug;
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+using namespace igraphics;
+#endif
 
 void ClapNameCopy(char* destination, const char* source)
 {
@@ -56,6 +65,19 @@ IPlugCLAP::IPlugCLAP(const InstanceInfo& info, const Config& config)
   mAudioIO64.Resize(nChans);
   
   SetHost(info.mHost->name, version);
+}
+
+IPlugCLAP::~IPlugCLAP()
+{
+#ifdef OS_LINUX
+#if defined WEBVIEW_EDITOR_DELEGATE
+  mWebViewTimer.reset();
+#endif
+  mTimer.reset();
+#ifndef NO_IGRAPHICS
+  mLinuxGuiTimer.reset();
+#endif
+#endif
 }
 
 uint32_t IPlugCLAP::tailGet() const noexcept
@@ -175,7 +197,7 @@ bool IPlugCLAP::EditorResize(int viewWidth, int viewHeight)
 
   if (HasUI())
   {
-    if (viewWidth != GetEditorWidth() || viewHeight != GetEditorHeight())
+    if ((viewWidth != GetEditorWidth() || viewHeight != GetEditorHeight()) && GetClapHost().canUseGui())
     {
       // Record the plug-in initiated size before asking the host. Some hosts
       // synchronously acknowledge request_resize() with set_size().
@@ -209,6 +231,9 @@ void IPlugCLAP::SetLatency(int samples)
 
   if (isActive() && !mLatencyRestartRequested)
   {
+    // clap_host_latency::changed() may only be called from within activate(),
+    // so record the change and report it on the next activation, requesting a
+    // restart if the plugin is currently active.
     mLatencyRestartRequested = true;
     runOnMainThread([this](){ if (!isBeingDestroyed()) GetClapHost().requestRestart(); });
   }
@@ -246,8 +271,21 @@ bool IPlugCLAP::init() noexcept
   // The host calls init only after the most-derived plug-in constructor has
   // completed, so the background timer cannot dispatch into a partial object.
   if (!mIsPresetDiscovery)
+  {
+#ifdef OS_LINUX
+    mTimer.reset(Timer::Create([this](Timer&) {
+      if (!mLinuxIdlePending.exchange(true))
+        _host.requestCallback();
+    }, IDLE_TIMER_RATE));
+    if (!mTimer)
+    {
+      fprintf(stderr, "Could not start the CLAP idle callback timer\n");
+      return false;
+    }
+#else
     CreateTimer();
-  
+#endif
+  }
   return true;
 }
 
@@ -266,6 +304,12 @@ bool IPlugCLAP::activate(double sampleRate, uint32_t minFrameCount, uint32_t max
   OnActivate(true);
   OnParamReset(kReset);
   OnReset();
+
+  if (mLatencyUpdate)
+  {
+    GetClapHost().latencyChanged();
+    mLatencyUpdate = false;
+  }
 
   mHostHasTail = GetClapHost().canUseTail();
   mTailCount = 0;
@@ -289,6 +333,14 @@ bool IPlugCLAP::activate(double sampleRate, uint32_t minFrameCount, uint32_t max
 void IPlugCLAP::deactivate() noexcept
 {
   OnActivate(false);
+
+  if (mParamsRescanAllPending)
+  {
+    mParamsRescanAllPending = false;
+
+    if (GetClapHost().canUseParams())
+      GetClapHost().paramsRescan(CLAP_PARAM_RESCAN_ALL);
+  }
 
   // TODO - should we clear mTailUpdate here or elsewhere?
 }
@@ -636,21 +688,26 @@ bool IPlugCLAP::stateSave(const clap_ostream* pStream) noexcept
     return false;
 
   IByteChunk chunk;
-  
+
   if (!SerializeState(chunk))
     return false;
 
-  int bytesWritten = 0;
+  // clap_ostream::write() may perform a short write (like POSIX write()) --
+  // it isn't required to write the whole buffer in one call, so this must
+  // loop until every byte is written rather than checking a single call's
+  // return value against the full size.
+  const uint8_t* pData = chunk.GetData();
+  int64_t remaining = chunk.Size();
 
-  while (bytesWritten < chunk.Size())
+  while (remaining > 0)
   {
-    const int bytesRemaining = chunk.Size() - bytesWritten;
-    const int64_t result = pStream->write(pStream, chunk.GetData() + bytesWritten, bytesRemaining);
+    const int64_t written = pStream->write(pStream, pData, static_cast<uint64_t>(remaining));
 
-    if (result <= 0 || result > bytesRemaining)
+    if (written <= 0 || written > remaining)
       return false;
 
-    bytesWritten += static_cast<int>(result);
+    pData += written;
+    remaining -= written;
   }
 
   return true;
@@ -677,7 +734,6 @@ bool IPlugCLAP::stateLoad(const clap_istream* pStream) noexcept
   // before publishing so a rejected load changes nothing.
   if (RestoresStateTransactionally() && ValidateState(chunk, 0) != chunk.Size())
     return false;
-      
   const int restoredPosition = UnserializeState(chunk, 0);
   const bool restoredOK = restoredPosition >= 0 && restoredPosition == chunk.Size();
   
@@ -722,6 +778,27 @@ bool IPlugCLAP::presetLoadFromLocation(uint32_t locationKind, const char* locati
   if (GetClapHost().canUsePresetLoad())
     GetClapHost().presetLoadLoaded(locationKind, location, loadKey);
   return true;
+}
+
+void IPlugCLAP::InformHostOfParameterDetailsChange()
+{
+  if (!GetClapHost().canUseParams())
+    return;
+
+  // NOTE: like all clap_host_params calls, this must be made on the main thread
+  if (isActive())
+  {
+    // Names, groups, display texts and values can be rescanned while active. Ranges, defaults and flags
+    // (CLAP_PARAM_RESCAN_ALL) can only be rescanned when deactivated, so ask the host to restart the plug-in.
+    // If the host doesn't restart it, the full rescan happens the next time it is deactivated
+    GetClapHost().paramsRescan(CLAP_PARAM_RESCAN_VALUES | CLAP_PARAM_RESCAN_TEXT | CLAP_PARAM_RESCAN_INFO);
+    mParamsRescanAllPending = true;
+    GetClapHost().requestRestart();
+  }
+  else
+  {
+    GetClapHost().paramsRescan(CLAP_PARAM_RESCAN_ALL);
+  }
 }
 
 // clap_plugin_params
@@ -776,20 +853,23 @@ bool IPlugCLAP::paramsValueToText(clap_id paramIdx, double value, char* display,
 
   const IParam* pParam = GetParam(paramIdx);
   const bool isDoubleType = pParam->Type() == IParam::kTypeDouble;
-  const double constrainedValue = isDoubleType ? pParam->ConstrainNormalized(value)
-                                               : pParam->Constrain(value);
 
   WDL_String str;
-  
-  pParam->GetDisplay(constrainedValue, isDoubleType, str);
-  
-  // Add Label
-  if (CStringHasContents(pParam->GetLabel()))
+
+  // Stepped parameters are exposed to CLAP with plain values, constrain so that display texts are found
+  const double plainValue = isDoubleType ? pParam->FromNormalized(pParam->ConstrainNormalized(value))
+                                         : pParam->Constrain(value);
+
+  pParam->GetDisplay(plainValue, false, str);
+
+  // Add Label, unless the value has display text (which wouldn't map back to a value with the label added)
+  if (CStringHasContents(pParam->GetLabel()) && !CStringHasContents(pParam->GetDisplayText(plainValue)))
   {
     str.Append(" ");
     str.Append(pParam->GetLabel());
   }
-  
+
+  // size includes the null terminator
   if (size <= static_cast<uint32_t>(str.GetLength()))
     return false;
     
@@ -1136,7 +1216,7 @@ bool IPlugCLAP::audioPortsGetConfig(uint32_t index, clap_audio_ports_config* pCo
     // N.B. Configs in iPlug2 currently have no names so we reconstruct the strings...
     configName.AppendFormatted(CLAP_NAME_SIZE, "%d", getNChans(direction, 0));
     
-    for (int i = 0; i < NBuses(direction, index); i++)
+    for (int i = 1; i < NBuses(direction, index); i++)
       configName.AppendFormatted(CLAP_NAME_SIZE, ".%d", getNChans(direction, i));
   };
   
@@ -1150,6 +1230,7 @@ bool IPlugCLAP::audioPortsGetConfig(uint32_t index, clap_audio_ports_config* pCo
   pConfig->input_port_count = static_cast<uint32_t>(NBuses(kInput, index));
   pConfig->output_port_count = static_cast<uint32_t>(NBuses(kOutput, index));
 
+  // Bus 0 is the main port (see audioPortsInfo), so any bus in a direction means a main port
   pConfig->has_main_input = pConfig->input_port_count > 0;
   pConfig->main_input_channel_count = pConfig->has_main_input ? getNChans(kInput, 0) : 0;
   pConfig->main_input_port_type = ClapPortType(pConfig->main_input_channel_count);
@@ -1295,7 +1376,7 @@ bool IPlugCLAP::guiIsApiSupported(const char* api, bool isFloating) noexcept
 #elif defined OS_LINUX
   return !isFloating && !strcmp(api, CLAP_WINDOW_API_X11);
 #else
-#error Not Implemented!
+  return false;
 #endif
 }
 
@@ -1311,7 +1392,7 @@ bool IPlugCLAP::guiSetParent(const clap_window* pWindow) noexcept
 #elif defined OS_LINUX
   return GUIWindowAttach(reinterpret_cast<void*>(static_cast<uintptr_t>(pWindow->x11)));
 #else
-#error Not Implemented!
+  return false;
 #endif
 }
 
@@ -1322,11 +1403,22 @@ bool IPlugCLAP::implementsGui() const noexcept
 
 bool IPlugCLAP::guiCreate(const char* api, bool isFloating) noexcept
 {
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+  return HasUI() && guiIsApiSupported(api, isFloating) && PrepareGraphics();
+#else
   return HasUI() && guiIsApiSupported(api, isFloating);
+#endif
 }
 
 void IPlugCLAP::guiDestroy() noexcept
 {
+#if defined OS_LINUX && defined WEBVIEW_EDITOR_DELEGATE
+  mWebViewTimer.reset();
+  mWebViewPending = false;
+#endif
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+  UnregisterLinuxHostCallbacks();
+#endif
   CloseWindow();
   mGUIOpen = false;
   mWindow = nullptr;
@@ -1346,6 +1438,13 @@ bool IPlugCLAP::guiShow() noexcept
 
 bool IPlugCLAP::guiHide() noexcept
 {
+#if defined OS_LINUX && defined WEBVIEW_EDITOR_DELEGATE
+  mWebViewTimer.reset();
+  mWebViewPending = false;
+#endif
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+  UnregisterLinuxHostCallbacks();
+#endif
   if (HasUI())
   {
     CloseWindow();
@@ -1365,6 +1464,9 @@ bool IPlugCLAP::guiCanResize() const noexcept
 
 bool IPlugCLAP::guiSetScale(double scale) noexcept
 {
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+  return HasUI() && SetHostScreenScale(static_cast<float>(scale));
+#else
   if (HasUI())
   {
     SetScreenScale(static_cast<float>(scale));
@@ -1374,6 +1476,7 @@ bool IPlugCLAP::guiSetScale(double scale) noexcept
   {
     return false;
   }
+#endif
 }
 
 bool IPlugCLAP::guiGetSize(uint32_t* pWidth, uint32_t* pHeight) noexcept
@@ -1407,8 +1510,42 @@ bool IPlugCLAP::GUIWindowAttach(void* pWindow) noexcept
 
 bool IPlugCLAP::OpenGUIWindow() noexcept
 {
-  mGUIOpen = OpenWindow(mWindow) != nullptr;
-  if (mGUIOpen && mHasPendingHostSize)
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+  UnregisterLinuxHostCallbacks();
+#endif
+  if (!OpenWindow(mWindow))
+  {
+#ifdef OS_LINUX
+    fprintf(stderr, "Could not attach the CLAP editor\n");
+    CloseWindow();
+#endif
+    mGUIOpen = false;
+    return false;
+  }
+  mGUIOpen = true;
+#if defined OS_LINUX && defined WEBVIEW_EDITOR_DELEGATE
+  mWebViewTimer.reset(Timer::Create([this](Timer&) {
+    if (!mWebViewPending.exchange(true))
+      _host.requestCallback();
+  }, 16));
+  if (!mWebViewTimer)
+  {
+    CloseWindow();
+    mGUIOpen = false;
+    return false;
+  }
+#endif
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+  // Host-driven mode: the host drives rendering via onTimer / onPosixFd.
+  static_cast<IGraphicsLinux*>(GetUI())->SetHostDriven(true);
+  if (!RegisterLinuxHostCallbacks())
+  {
+    CloseWindow();
+    mGUIOpen = false;
+    return false;
+  }
+#endif
+  if (mHasPendingHostSize)
   {
     // set_size() may precede parent attachment or arrive while hidden.
     // Creating the editor can report its default size, so restore the host's
@@ -1420,6 +1557,32 @@ bool IPlugCLAP::OpenGUIWindow() noexcept
   return mGUIOpen;
 }
 
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+bool IPlugCLAP::guiGetResizeHints(clap_gui_resize_hints_t* pHints) noexcept
+{
+  if (!HasUI() || !GetUI())
+    return false;
+
+  pHints->can_resize_horizontally = true;
+  pHints->can_resize_vertically = true;
+
+  if (GetUI()->GetResizerMode() == EUIResizerMode::Scale)
+  {
+    pHints->preserve_aspect_ratio = true;
+    pHints->aspect_ratio_width = GetEditorWidth();
+    pHints->aspect_ratio_height = GetEditorHeight();
+  }
+  else
+  {
+    pHints->preserve_aspect_ratio = false;
+    pHints->aspect_ratio_width = 0;
+    pHints->aspect_ratio_height = 0;
+  }
+
+  return true;
+}
+#endif
+
 bool IPlugCLAP::guiAdjustSize(uint32_t* pWidth, uint32_t* pHeight) noexcept
 {
   Trace(TRACELOC, "width:%i height:%i\n", *pWidth, *pHeight);
@@ -1428,7 +1591,12 @@ bool IPlugCLAP::guiAdjustSize(uint32_t* pWidth, uint32_t* pHeight) noexcept
   {
     int w = *pWidth;
     int h = *pHeight;
-    ConstrainHostEditorResize(w, h);
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+    if (GetUI())
+      static_cast<IGraphicsLinux*>(GetUI())->ConstrainHostResize(w, h);
+    else
+#endif
+      ConstrainHostEditorResize(w, h);
     *pWidth = w;
     *pHeight = h;
     
@@ -1569,3 +1737,117 @@ uint32_t IPlugCLAP::NChannels(ERoute direction, uint32_t bus) const
 {
   return NChannels(direction, bus, mConfigIdx);
 }
+
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+void IPlugCLAP::onTimer(clap_id timerId) noexcept
+{
+  if (mGUIOpen && timerId != CLAP_INVALID_ID && timerId == mLinuxTimerId)
+    if (auto* pGraphics = static_cast<IGraphicsLinux*>(GetUI()))
+    {
+      pGraphics->OnDisplayTimer();
+      CheckLinuxGuiClosed();
+    }
+}
+
+void IPlugCLAP::onPosixFd(int fd, clap_posix_fd_flags_t flags) noexcept
+{
+  if (mGUIOpen && fd == mLinuxFd && (flags & CLAP_POSIX_FD_READ))
+  {
+    if (auto* pGraphics = static_cast<IGraphicsLinux*>(GetUI()))
+      pGraphics->ProcessX11Events();
+    CheckLinuxGuiClosed();
+  }
+}
+
+#endif
+
+#if defined OS_LINUX
+void IPlugCLAP::onMainThread() noexcept
+{
+#if defined WEBVIEW_EDITOR_DELEGATE
+  mWebViewPending = false;
+  if (mGUIOpen)
+    IPlugLinuxWebViewPump();
+#endif
+  if (mLinuxIdlePending.exchange(false))
+    OnTimer();
+#ifndef NO_IGRAPHICS
+  if (mLinuxCallbackPending.exchange(false) && mGUIOpen)
+    if (auto* pGraphics = static_cast<IGraphicsLinux*>(GetUI()))
+    {
+      pGraphics->OnDisplayTimer();
+      CheckLinuxGuiClosed();
+    }
+#endif
+}
+#endif
+
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+void IPlugCLAP::CheckLinuxGuiClosed() noexcept
+{
+  auto* pGraphics = static_cast<IGraphicsLinux*>(GetUI());
+  if (!pGraphics || pGraphics->WindowCloseRequested() || !pGraphics->WindowIsOpen())
+  {
+    UnregisterLinuxHostCallbacks();
+    mGUIOpen = false;
+    CloseWindowIfRequested();
+  }
+}
+
+bool IPlugCLAP::RegisterLinuxHostCallbacks() noexcept
+{
+  auto* pGraphics = static_cast<IGraphicsLinux*>(GetUI());
+  if (!pGraphics || !pGraphics->WindowIsOpen())
+    return false;
+
+  const int fd = pGraphics->GetX11Fd();
+  if (fd >= 0 && _host.canUsePosixFdSupport())
+  {
+    if (_host.posixFdSupportRegister(fd, CLAP_POSIX_FD_READ))
+      mLinuxFd = fd;
+    else
+      fprintf(stderr, "CLAP host rejected the X11 file descriptor; polling on GUI ticks\n");
+  }
+  const uint32_t periodMs = std::max(1u, static_cast<uint32_t>(1000.0 / pGraphics->FPS()));
+  if (_host.canUseTimerSupport())
+  {
+    clap_id timerId = CLAP_INVALID_ID;
+    if (_host.timerSupportRegister(periodMs, &timerId) && timerId != CLAP_INVALID_ID)
+    {
+      mLinuxTimerId = timerId;
+      return true;
+    }
+  }
+
+  fprintf(stderr, "CLAP host timer unavailable; requesting main-thread GUI callbacks instead\n");
+  mLinuxGuiTimer.reset(Timer::Create([this](Timer&) {
+    if (!mLinuxCallbackPending.exchange(true))
+      _host.requestCallback();
+  }, periodMs));
+  if (!mLinuxGuiTimer)
+  {
+    fprintf(stderr, "Could not start the CLAP main-thread callback timer\n");
+    UnregisterLinuxHostCallbacks();
+    return false;
+  }
+  return true;
+}
+
+void IPlugCLAP::UnregisterLinuxHostCallbacks() noexcept
+{
+  mLinuxGuiTimer.reset();
+  mLinuxCallbackPending = false;
+  if (mLinuxTimerId != CLAP_INVALID_ID)
+  {
+    if (!_host.timerSupportUnregister(mLinuxTimerId))
+      fprintf(stderr, "Could not unregister the CLAP GUI timer\n");
+    mLinuxTimerId = CLAP_INVALID_ID;
+  }
+  if (mLinuxFd >= 0)
+  {
+    if (!_host.posixFdSupportUnregister(mLinuxFd))
+      fprintf(stderr, "Could not unregister the CLAP X11 file descriptor\n");
+    mLinuxFd = -1;
+  }
+}
+#endif

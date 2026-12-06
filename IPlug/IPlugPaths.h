@@ -19,6 +19,36 @@
 
 BEGIN_IPLUG_NAMESPACE
 
+/** @return \c true if \p str contains a ".." component delimited by '/'. Used to
+ * reject directory traversal in environment-provided paths and resource names
+ * before they are composed into filesystem paths (CWE-22 / CWE-73). */
+static inline bool PathHasDotDotComponent(const char* str)
+{
+  if (!str)
+    return false;
+
+  for (const char* s = str; *s;)
+  {
+    const char* slash = strchr(s, '/');
+    const size_t len = slash ? static_cast<size_t>(slash - s) : strlen(s);
+    if (len == 2 && s[0] == '.' && s[1] == '.')
+      return true;
+    if (!slash)
+      break;
+    s = slash + 1;
+  }
+  return false;
+}
+
+/** @return \c true if \p dir is safe to use as a base directory: a non-empty
+ * absolute path containing no ".." component. Validate environment-provided
+ * config dirs (e.g. \c XDG_CONFIG_HOME, \c HOME) with this before composing
+ * paths, per the XDG spec (which requires absolute paths) and CWE-22. */
+static inline bool IsSafeAbsoluteDir(const char* dir)
+{
+  return dir && dir[0] == '/' && !PathHasDotDotComponent(dir);
+}
+
 #if defined OS_MAC || defined OS_IOS
 using PluginIDType = const char *;
 #elif defined OS_WIN
@@ -37,10 +67,12 @@ extern void HostPath(WDL_String& path, const char* bundleID = 0);
  * handle (Windows), or an address inside the plug-in module (Linux). */
 extern void PluginPath(WDL_String& path, PluginIDType pExtra);
 
-/** Get the path to the plug-in bundle resource path. On macOS and iOS if this is called in an AUv3 app extension it will return the bundle of the parent app
- * iOS bundles are flat, so the path is just to the .app where as macOS bundles contain a resources subfolder
- * On Windows and Linux this is useful for VST3 plug-ins whose bundle contains
- * a Contents/Resources directory.
+/** Get the path to the plug-in bundle resource path.
+ * On macOS AUv3, this returns the AUv3 Framework bundle's resources (not the container app)
+ * for sandbox compatibility - the appex cannot access the container app's resources.
+ * On iOS, if this is called in an AUv3 app extension it will return the bundle of the parent app.
+ * iOS bundles are flat, so the path is just to the .app, whereas macOS bundles contain a resources subfolder.
+ * On Windows and Linux this is useful for VST3/CLAP plug-ins whose bundle or sidecar contains resources.
  * @param path WDL_String reference where the path will be put on success or empty string on failure
  * @param pExtra This should be a const char* bundle ID (macOS/iOS), an HMODULE
  * handle (Windows), or an address inside the plug-in module (Linux). */
@@ -106,6 +138,9 @@ extern bool IsXPCAuHost();
 
 /** @return \c true if in an out-of-process AUv3  */
 extern bool IsOOPAuv3AppExtension();
+
+/** @return \c true if the bundleID indicates an AUv3 app extension bundle */
+extern bool IsAUv3AppExtensionBundleID(const char* bundleID);
 
 #endif
 

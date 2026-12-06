@@ -1,12 +1,12 @@
-This is the location of various tests, which are currently just a few iPlug2 Projects
+This is the location of the iPlug2 tests.
 
-- **IGraphicsTest** : An IPlug project that includes many controls to test different functionality 
+- **[Automated](Automated/README.md)** : Unit and integration tests for IPlug and IGraphics (Catch2/CTest). These run headlessly on all platforms and in CI.
+
+The remaining tests are iPlug2 projects, for testing things by hand in a host:
+
+- **[IGraphicsTest](https://iplug2.github.io/WASM/IGraphicsTest/)** : An IPlug project that includes many controls to test different functionality 
   of IGraphics, with different drawing and platform backends.
   
-  Try it online : [NANOVG/WebGL](https://iplug2.github.io/NANOVG/IGraphicsTest/) | [HTML5 Canvas](https://iplug2.github.io/CANVAS/IGraphicsTest/)
-- **IGraphicsStressTest** : An IPlug project to test drawing lots of things
+- **[IGraphicsStressTest](https://iplug2.github.io/WASM/IGraphicsStressTest/)** : An IPlug project to test drawing lots of things
 
-  Try it online : [NANOVG/WebGL](https://iplug2.github.io/NANOVG/IGraphicsStressTest/) | [HTML5 Canvas](https://iplug2.github.io/CANVAS/IGraphicsStressTest/)
-- **MetaParamTest** : An IPlug project to test parameters that affect other parameters, a.k.a. Meta Parameters
-
-  Try it online : [NANOVG/WebGL](https://iplug2.github.io/NANOVG/MetaParamTest/) | [HTML5 Canvas](https://iplug2.github.io/CANVAS/MetaParamTest/)
+- **[MetaParamTest](https://iplug2.github.io/WASM/MetaParamTest/)** : An IPlug project to test parameters that affect other parameters, a.k.a. Meta Parameters

@@ -20,6 +20,13 @@
 // Thanks to Olli Wang/MOUI for much of this macro magic  https://github.com/ollix/moui
 
 #if defined IGRAPHICS_GL
+
+#if defined OS_MAC || defined OS_IOS
+#if defined IGRAPHICS_GLES2 || defined IGRAPHICS_GLES3
+  #include <libGLESv2/angle_gl.h>
+#endif
+#endif
+
   #define NANOVG_FBO_VALID 1
   #include "nanovg_gl_utils.h"
 #elif defined IGRAPHICS_METAL
@@ -119,7 +126,8 @@ public:
   void* GetDrawContext() override { return (void*) mVG; }
     
   IBitmap LoadBitmap(const char* name, int nStates, bool framesAreHorizontal, int targetScale) override;
-  void ReleaseBitmap(const IBitmap& bitmap) override { }; // NO-OP
+  /** Removes a bitmap loaded with LoadBitmap from this context's cache and deletes its texture. Every IBitmap that refers to it becomes invalid */
+  void ReleaseBitmap(const IBitmap& bitmap) override;
   void RetainBitmap(const IBitmap& bitmap, const char * cacheName) override { }; // NO-OP
   bool BitmapExtSupported(const char* ext) override;
 

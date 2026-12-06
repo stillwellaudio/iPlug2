@@ -11,7 +11,11 @@
 #include "IGraphicsEditorDelegate.h"
 #include "IGraphics.h"
 #include "IControl.h"
-#if defined OS_LINUX && (defined VST3_API || defined VST3C_API)
+#include <algorithm>
+#include <cmath>
+#include <climits>
+
+#ifdef OS_LINUX
 #include "IGraphicsLinux.h"
 #endif
 
@@ -29,6 +33,15 @@ IGEditorDelegate::~IGEditorDelegate()
 
 void* IGEditorDelegate::OpenWindow(void* pParent)
 {
+#ifdef OS_LINUX
+  if (mGraphics && static_cast<IGraphicsLinux*>(mGraphics.get())->IsInPlatformCallback())
+  {
+    fprintf(stderr, "Cannot reopen the Linux editor during graphics dispatch\n");
+    return nullptr;
+  }
+  if (!PrepareGraphics())
+    return nullptr;
+#else
   IGEditorDelegate::CloseWindow();
   if(!mGraphics)
   {
@@ -36,23 +49,43 @@ void* IGEditorDelegate::OpenWindow(void* pParent)
     if (mLastWidth && mLastHeight && mLastScale)
       GetUI()->Resize(mLastWidth, mLastHeight, mLastScale);
   }
-  
-#if defined OS_LINUX && (defined VST3_API || defined VST3C_API)
-  if (mGraphics)
-    static_cast<IGraphicsLinux*>(mGraphics.get())->SetHostDriven(mEditorHostDriven);
 #endif
+  
   if(mGraphics)
-    return mGraphics->OpenWindow(pParent);
+  {
+    void* window = mGraphics->OpenWindow(pParent);
+#ifdef OS_LINUX
+    if (!window)
+      CloseWindow();
+#endif
+    return window;
+  }
   else
     return nullptr;
 }
 
 void IGEditorDelegate::CloseWindow()
 {
+#ifdef OS_LINUX
+  if (!mGraphics)
+    return;
+  auto* graphics = static_cast<IGraphicsLinux*>(mGraphics.get());
+  if (graphics->IsInPlatformCallback())
+  {
+    graphics->RequestWindowClose();
+    return;
+  }
+#endif
   if (!mClosing)
   {
     mClosing = true;
-    IEditorDelegate::CloseWindow();
+#ifdef OS_LINUX
+    if (mGraphics->WindowIsOpen())
+      IEditorDelegate::CloseWindow();
+#else
+    if (mGraphics)
+      IEditorDelegate::CloseWindow();
+#endif
   
     if (mGraphics)
     {
@@ -67,24 +100,46 @@ void IGEditorDelegate::CloseWindow()
   }
 }
 
-#if defined OS_LINUX && (defined VST3_API || defined VST3C_API)
-void IGEditorDelegate::SetEditorHostDriven(bool enabled)
+#ifdef OS_LINUX
+bool IGEditorDelegate::PrepareGraphics()
 {
-  mEditorHostDriven = enabled;
-  if (mGraphics)
-    static_cast<IGraphicsLinux*>(mGraphics.get())->SetHostDriven(enabled);
+  if (!mGraphics)
+  {
+    mGraphics.reset(CreateGraphics());
+    if (!mGraphics)
+      return false;
+    if (mLastWidth && mLastHeight && mLastScale)
+      mGraphics->Resize(mLastWidth, mLastHeight, mLastScale);
+    if (mHostScreenScale > 0.f)
+      mGraphics->SetScreenScale(mHostScreenScale);
+    SetEditorSize(mGraphics->WindowWidth() * mGraphics->GetScreenScale(),
+                  mGraphics->WindowHeight() * mGraphics->GetScreenScale());
+  }
+  return true;
 }
 
-void IGEditorDelegate::OnEditorHostFrame(const std::function<void()>& idle, bool draw)
+bool IGEditorDelegate::SetHostScreenScale(float scale)
 {
-  auto graphics = mGraphics; // Host popup callbacks can remove the editor.
-  if (graphics)
-    static_cast<IGraphicsLinux*>(graphics.get())->OnHostFrame(idle, draw);
+  if (!std::isfinite(scale) || scale <= 0.f || !PrepareGraphics())
+    return false;
+  const double width = mGraphics->WindowWidth() * static_cast<double>(scale);
+  const double height = mGraphics->WindowHeight() * static_cast<double>(scale);
+  if (width < 1. || height < 1. || width >= INT_MAX || height >= INT_MAX)
+    return false;
+  mHostScreenScale = scale;
+  static_cast<IGraphicsLinux*>(mGraphics.get())->SetScreenScaleFromHost(scale);
+  return true;
 }
 
-unsigned IGEditorDelegate::GetEditorFrameInterval() const
+bool IGEditorDelegate::CloseWindowIfRequested()
 {
-  return mGraphics ? static_cast<unsigned>(std::max(1, 1000 / std::max(1, mGraphics->FPS()))) : 16;
+  if (mGraphics && !static_cast<IGraphicsLinux*>(mGraphics.get())->IsInPlatformCallback() &&
+      static_cast<IGraphicsLinux*>(mGraphics.get())->WindowCloseRequested())
+  {
+    CloseWindow();
+    return true;
+  }
+  return false;
 }
 #endif
 
@@ -92,6 +147,9 @@ void IGEditorDelegate::OnParentWindowResize(int width, int height)
 {
   if (auto* pGraphics = GetUI()) 
   {
+#ifdef OS_LINUX
+    static_cast<IGraphicsLinux*>(pGraphics)->ResizeFromHost(width, height);
+#else
     const auto platformScale = pGraphics->GetPlatformWindowScale();
     const int windowWidth = static_cast<int>(width / platformScale);
     const int windowHeight = static_cast<int>(height / platformScale);
@@ -152,13 +210,18 @@ void IGEditorDelegate::OnParentWindowResize(int width, int height)
     // Responsive layouts and host sizes that cannot be represented by a
     // permitted uniform scale keep the existing logical-canvas resize path.
     pGraphics->Resize(windowWidth, windowHeight, 1.0f, false);
+#endif
   }
 }
 
 void IGEditorDelegate::SetScreenScale(float scale)
 {
+#ifdef OS_LINUX
+  SetHostScreenScale(scale);
+#else
   if (GetUI())
     mGraphics->SetScreenScale(scale);
+#endif
 }
 
 bool IGEditorDelegate::ConstrainHostEditorResize(int& w, int& h) const

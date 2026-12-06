@@ -17,7 +17,9 @@
  */
 
 #include <functional>
+#include <vector>
 #include <chrono>
+#include <cmath>
 #include <numeric>
 
 #include "IPlugUtilities.h"
@@ -46,6 +48,7 @@ using IAnimationFunction = std::function<void(IControl*)>;
 using IControlFunction = std::function<void(IControl*)>;
 using ILambdaDrawFunction = std::function<void(ILambdaControl*, IGraphics&, IRECT&)>;
 using IKeyHandlerFunc = std::function<bool(const IKeyPress& key, bool isUp)>;
+using IDropHandlerFunc = std::function<bool(const std::vector<const char*>& paths, float x, float y)>;
 using IMsgBoxCompletionHandlerFunc = std::function<void(EMsgBoxResult result)>;
 using IFileDialogCompletionHandlerFunc = std::function<void(const WDL_String& fileName, const WDL_String& path)>;
 using IColorPickerHandlerFunc = std::function<void(const IColor& result)>;
@@ -53,6 +56,7 @@ using IGestureFunc = std::function<void(IControl*, const IGestureInfo&)>;
 using IPopupFunction = std::function<void(IPopupMenu* pMenu)>;
 using IDisplayTickFunc = std::function<void()>;
 using IUIAppearanceChangedFunc = std::function<void(EUIAppearance appearance)>;
+using ILiveEditEventFunc = std::function<void(const char* eventJson)>;
 using ITouchID = uintptr_t;
 
 /** A click action function that does nothing */
@@ -118,10 +122,10 @@ public:
   int H() const { return mH; }
 
   /** @return Width of a single frame in pixels */
-  int FW() const { return (mFramesAreHorizontal ? mW / mN : mW); }
+  int FW() const { return (mFramesAreHorizontal && mN > 0 ? mW / mN : mW); }
   
   /** @return Height of a single frame in pixels */
-  int FH() const { return (mFramesAreHorizontal ? mH : mH / mN); }
+  int FH() const { return (mFramesAreHorizontal || mN <= 0 ? mH : mH / mN); }
   
   /** @return number of frames */
   int N() const { return mN; }
@@ -327,7 +331,7 @@ struct IColor
 
     if (fMin == fMax) { s = 0.f; h = 0.f; l /= 100.f; return; }
     else if (l < 50.f) { s = 100.f * fDiff / fSum; }
-    else { s = 100.f * fDiff / (2.f - fDiff); }
+    else { s = 100.f * fDiff / (2.f - fSum); }
 
     if (fMax == fR) { h = 60.f * (fG - fB) / fDiff; }
     if (fMax == fG) { h = 60.f * (fB - fR) / fDiff + 120.f; }
@@ -340,8 +344,8 @@ struct IColor
     l /= 100.f;
   }
 
-  /** \todo
-   * @return int \todo */
+  /** Gets the lightness of the color (HSL lightness component)
+   * @return The lightness value (0-255), calculated as (min(R,G,B) + max(R,G,B)) / 2 */
   int GetLuminosity() const
   {
     int min = R < G ? (R < B ? R : B) : (G < B ? G : B);
@@ -407,7 +411,7 @@ struct IColor
   }
   
   /** Create an IColor from a color code in a CString. Can be used to convert a hex code into an IColor object.
-   * @param hexStr CString representation of the color code (no alpha). Use with hex numbers, e.g. "#ff38a2". WARNING: This does very little error checking
+   * @param hexStr CString representation of the color code, with or without alpha. Use with hex numbers, e.g. "#ff38a2" or "#ff38a2ff". WARNING: This does very little error checking
    * @return IColor A new IColor based on the color code provided */
   static IColor FromColorCodeStr(const char* hexStr)
   {
@@ -415,9 +419,14 @@ struct IColor
     
     if ((str.GetLength() == 7 || str.GetLength() == 9) && str.Get()[0] == '#')
     {
+      const bool hasAlpha = str.GetLength() == 9;
       str.DeleteSub(0, 1);
+      const unsigned long colorCode = std::stoul(str.Get(), nullptr, 16);
 
-      return FromColorCode(static_cast<int>(std::stoul(str.Get(), nullptr, 16)));
+      if (hasAlpha)
+        return FromColorCode(static_cast<int>(colorCode >> 8), static_cast<int>(colorCode & 0xFF));
+
+      return FromColorCode(static_cast<int>(colorCode));
     }
     else
     {
@@ -1829,8 +1838,8 @@ public:
   /** Fill an IRECTList with divisons of an input IRECT
    * @param input The input rectangle
    * @param rects The output IRECTList
-   * @param rowFractions Initializer list of fractions for the grid rows (should sum to 1.0)
-   * @param colFractions Initializer list of fractions for the grid columns (should sum to 1.0)
+   * @param rowFractions Initializer list of fractions for the grid rows (must sum to 1.0, within a tolerance of 0.0001 to allow for rounding error)
+   * @param colFractions Initializer list of fractions for the grid columns (must sum to 1.0, within the same tolerance)
    * @param layoutDir By default the cell idx increases horizontally (by row). If set to EDirection::Vertical, cell idx increases vertically (by column).
    * @return \c true if the row and column fractions summed to 1.0, and grid creation was successful */
   static bool GetFracGrid(const IRECT& input, IRECTList& rects, const std::initializer_list<float>& rowFractions, const std::initializer_list<float>& colFractions, EDirection layoutDir = EDirection::Horizontal)
@@ -1839,10 +1848,13 @@ public:
     float y = 0.;
     float x = 0.;
 
-    if(std::accumulate(rowFractions.begin(), rowFractions.end(), 0.f) != 1.)
+    // the fractions are summed in single precision, so allow for rounding error
+    const float tolerance = 1e-4f;
+
+    if(std::abs(std::accumulate(rowFractions.begin(), rowFractions.end(), 0.f) - 1.f) > tolerance)
       return false;
     
-    if(std::accumulate(colFractions.begin(), colFractions.end(), 0.f) != 1.)
+    if(std::abs(std::accumulate(colFractions.begin(), colFractions.end(), 0.f) - 1.f) > tolerance)
       return false;
 
     if (layoutDir == EDirection::Horizontal)
@@ -1944,10 +1956,10 @@ public:
   }
   
 private:
-  /** \todo 
-   * @param r \todo
-   * @param i \todo
-   * @return IRECT \todo */
+  /** Shrinks a rectangle by removing the intersection area
+   * @param r The original rectangle
+   * @param i The intersection rectangle to remove
+   * @return The remaining portion of the original rectangle */
   IRECT Shrink(const IRECT &r, const IRECT &i)
   {
     if (i.L != r.L)
@@ -1959,10 +1971,10 @@ private:
     return IRECT(r.L, i.B, r.R, r.B);
   }
   
-  /** \todo 
-   * @param r \todo
-   * @param i \todo
-   * @return IRECT \todo */
+  /** Splits a rectangle around an intersection, adding one part to the list
+   * @param r The rectangle to split
+   * @param i The intersection rectangle
+   * @return The remaining portion after adding the split part to the list */
   IRECT Split(const IRECT r, const IRECT &i)
   {
     if (r.L == i.L)
@@ -2051,11 +2063,11 @@ struct IMatrix
     return Transform(IMatrix(1.0, std::tan(DegToRad(ya)), std::tan(DegToRad(xa)), 1.0, 0.0, 0.0));
   }
   
-  /** Transforms the point x, y  \todo
-   * @param x The x coordinate to transform
-   * @param y The y coordinate to transform
-   * @param x0 \todo
-   * @param y0 \todo */
+  /** Transforms a point using this matrix
+   * @param x Output x coordinate after transformation
+   * @param y Output y coordinate after transformation
+   * @param x0 Input x coordinate
+   * @param y0 Input y coordinate */
   void TransformPoint(double& x, double& y, double x0, double y0) const
   {
     x = x0 * mXX + y0 * mXY + mTX;
@@ -2070,10 +2082,10 @@ struct IMatrix
     TransformPoint(x, y, x, y);
   };
   
-  /** \todo 
-   * @param before \todo
-   * @param after \todo
-   * @return IMatrix& The result of the transform */
+  /** Sets up a transformation matrix to map one rectangle to another
+   * @param before The source rectangle
+   * @param after The destination rectangle
+   * @return Reference to this matrix after transformation */
   IMatrix& Transform(const IRECT& before, const IRECT& after)
   {
     const double sx = after.W() / before.W();
@@ -2513,7 +2525,8 @@ struct IVStyle
    * @param frameThickness The thickness of the controls frame elements
    * @param shadowOffset The distance of the shadow from the foreground
    * @param widgetFrac The fraction of the widget area (control area - label/value if shown) that the widget occupies
-   * @param angle The rotation angle in degrees of e.g. the handle/pointer on an IVSlider */
+   * @param angle The rotation angle in degrees of e.g. the handle/pointer on an IVSlider
+   * @param labelOrientation The side of the control on which the label is placed */
   IVStyle(bool showLabel = DEFAULT_SHOW_LABEL,
           bool showValue = DEFAULT_SHOW_VALUE,
           const IVColorSpec& colors = {DEFAULT_BGCOLOR, DEFAULT_FGCOLOR, DEFAULT_PRCOLOR, DEFAULT_FRCOLOR, DEFAULT_HLCOLOR, DEFAULT_SHCOLOR, DEFAULT_X1COLOR, DEFAULT_X2COLOR, DEFAULT_X3COLOR},
@@ -2543,6 +2556,7 @@ struct IVStyle
   , colorSpec(colors)
   , labelText(labelText)
   , valueText(valueText)
+  , labelOrientation(labelOrientation)
   {
   }
   
@@ -2572,6 +2586,91 @@ struct IVStyle
 };
 
 const IVStyle DEFAULT_STYLE = IVStyle();
+
+/** The semantic role of a control (or part of a control), reported to assistive technology such as screen readers */
+enum class EAccessibleRole
+{
+  None, // Not exposed to assistive technology
+  Group,
+  Label,
+  Button,
+  Toggle,
+  Slider,
+  ComboBox,
+  RadioGroup,
+  RadioButton,
+  TabList,
+  Tab,
+  Meter,
+  Image,
+  TextInput,
+  Menu, // A pop-up menu or a sub-menu, the parent of MenuItem nodes
+  MenuItem
+};
+
+/** An action that can be performed on a control via assistive technology or keyboard navigation */
+enum class EAccessibleAction
+{
+  Click,
+  Increment,
+  Decrement,
+  SetValue,
+  Focus // The focus is about to be moved to a node by assistive technology. A control that moves the focus itself can return true from IControl::OnAccessibleAction()
+};
+
+/** Used to describe a control (or a part of a control) to assistive technology. @see IControl::GetAccessibleNodes() */
+struct IAccessibleNode
+{
+  EAccessibleRole role = EAccessibleRole::None;
+  WDL_String label; // The name of the node, e.g. "Gain"
+  WDL_String valueText; // The value as it should be read out, e.g. "-6 dB"
+  WDL_String description; // Optional extra information, e.g. a tooltip
+  IRECT bounds; // In the same coordinate space as IControl::GetRECT()
+  bool hasNumericValue = false;
+  double value = 0.; // Only valid if hasNumericValue, in the same units as min/max/step
+  double min = 0.;
+  double max = 1.;
+  double step = 0.01;
+  int toggled = -1; // -1: not toggleable, 0: off, 1: on
+  int expanded = -1; // -1: not expandable, 0: collapsed, 1: expanded. For e.g. a button that shows/hides a section
+  bool selected = false; // For RadioButton/Tab
+  bool disabled = false;
+  bool focusable = false; // Can take keyboard focus
+  int parent = 0; // For nodes after the first: the index in the list of the node that this is a child of, which must come before it
+
+  /** @return \c true if the role is one that the user can interact with */
+  bool IsInteractive() const
+  {
+    switch (role)
+    {
+      case EAccessibleRole::Button:
+      case EAccessibleRole::Toggle:
+      case EAccessibleRole::Slider:
+      case EAccessibleRole::ComboBox:
+      case EAccessibleRole::RadioButton:
+      case EAccessibleRole::Tab:
+      case EAccessibleRole::TextInput:
+      case EAccessibleRole::MenuItem:
+        return true;
+      default:
+        return false;
+    }
+  }
+
+  bool operator==(const IAccessibleNode& rhs) const
+  {
+    return role == rhs.role && bounds == rhs.bounds && hasNumericValue == rhs.hasNumericValue
+      && value == rhs.value && min == rhs.min && max == rhs.max && step == rhs.step
+      && toggled == rhs.toggled && expanded == rhs.expanded && selected == rhs.selected && disabled == rhs.disabled && focusable == rhs.focusable && parent == rhs.parent
+      && !strcmp(label.Get(), rhs.label.Get()) && !strcmp(valueText.Get(), rhs.valueText.Get())
+      && !strcmp(description.Get(), rhs.description.Get());
+  }
+
+  bool operator!=(const IAccessibleNode& rhs) const { return !(*this == rhs); }
+};
+
+/** A list of IAccessibleNode. The first node describes the control itself, any following nodes are its children */
+using IAccessibleNodeList = std::vector<IAccessibleNode>;
 
 END_IGRAPHICS_NAMESPACE
 END_IPLUG_NAMESPACE

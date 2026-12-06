@@ -76,11 +76,6 @@ public:
   
   /** Get a pointer to the IGraphics context */
   IGraphics* GetUI() { return mGraphics.get(); };
-#if defined OS_LINUX && (defined VST3_API || defined VST3C_API)
-  void SetEditorHostDriven(bool enabled);
-  void OnEditorHostFrame(const std::function<void()>& idle, bool draw);
-  unsigned GetEditorFrameInterval() const;
-#endif
 
   /** Get a const pointer to the IGraphics context */
   const IGraphics* GetUI() const { return mGraphics.get(); };
@@ -96,20 +91,30 @@ public:
    * @return The new chunk position (endPos) */
   int UnserializeEditorSize(const IByteChunk& chunk, int startPos);
     
+#ifdef OS_LINUX
+  /** Create the editor model before a host asks for its size, without opening a window. */
+  bool PrepareGraphics();
+  /** Apply and remember an explicit host scale, including before attachment. */
+  bool SetHostScreenScale(float scale);
+  bool HasHostScreenScale() const { return mHostScreenScale > 0.f; }
+
+  /** Complete a pending native close on the owner's main thread, outside graphics dispatch. */
+  bool CloseWindowIfRequested();
+#endif
+
 protected:
   std::function<IGraphics*()> mMakeGraphicsFunc = nullptr;
   std::function<void(IGraphics* pGraphics)> mLayoutFunc = nullptr;
+
 private:
-#if defined OS_LINUX && (defined VST3_API || defined VST3C_API)
-  std::shared_ptr<IGraphics> mGraphics;
-  bool mEditorHostDriven = false;
-#else
   std::unique_ptr<IGraphics> mGraphics;
-#endif
   int mLastWidth = 0;
   int mLastHeight = 0;
   float mLastScale = 0.f;
   bool mClosing = false; // used to prevent re-entrancy on closing
+#ifdef OS_LINUX
+  float mHostScreenScale = 0.f;
+#endif
 };
 
 END_IGRAPHICS_NAMESPACE

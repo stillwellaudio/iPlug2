@@ -19,6 +19,11 @@
 
 #if defined OS_WEB
 #include <emscripten/val.h>
+#elif defined OS_LINUX
+#include <cerrno>
+#include <unistd.h>
+#include <climits>
+#include <dlfcn.h>
 #elif defined OS_WIN
 #include <windows.h>
 #include <Shlobj.h>
@@ -89,7 +94,7 @@ void BundleResourcePath(WDL_String& path, HMODULE pExtra)
 #ifdef ARCH_64BIT
   path.SetLen(path.GetLength() - strlen("x86_64-win/"));
 #else
-  path.SetLen(path.GetLength() - strlen("x86-win/"));
+  path.SetLen(path.GetLength() - strlen("arm64ec-win/"));
 #endif
   path.Append("Resources\\");
 #endif
@@ -245,6 +250,8 @@ const void* LoadWinResource(const char* resid, const char* type, int& sizeInByte
 
 namespace {
 
+static void IPlugPathsDladdrAnchor() {}
+
 bool ModuleFilePath(void* symbol, std::filesystem::path& result)
 {
   if (!symbol)
@@ -297,7 +304,7 @@ void PluginPath(WDL_String& path, void* pExtra)
 {
   path.Set("");
   std::filesystem::path modulePath;
-  void* symbol = pExtra ? pExtra : reinterpret_cast<void*>(&PluginPath);
+  void* symbol = pExtra ? pExtra : reinterpret_cast<void*>(&IPlugPathsDladdrAnchor);
   if (ModuleFilePath(symbol, modulePath))
     SetDirectoryPath(path, modulePath.parent_path());
 }
@@ -306,7 +313,7 @@ void BundleResourcePath(WDL_String& path, void* pExtra)
 {
   path.Set("");
   std::filesystem::path modulePath;
-  void* symbol = pExtra ? pExtra : reinterpret_cast<void*>(&BundleResourcePath);
+  void* symbol = pExtra ? pExtra : reinterpret_cast<void*>(&IPlugPathsDladdrAnchor);
   if (!ModuleFilePath(symbol, modulePath))
     return;
 
@@ -391,7 +398,6 @@ EResourceLocation LocateResource(
   void* pHInstance,
   const char* sharedResourcesSubPath)
 {
-  (void) type;
   (void) bundleID;
   result.Set("");
   if (!CStringHasContents(name))
@@ -401,7 +407,41 @@ EResourceLocation LocateResource(
   BundleResourcePath(bundlePath, pHInstance);
   if (bundlePath.GetLength() > 0)
   {
+    if (CStringHasContents(type))
+    {
+      const auto typedResource = linux_paths::FindResource(
+        std::filesystem::path(bundlePath.Get()) / type, name);
+      if (!typedResource.empty())
+      {
+        result.Set(typedResource.c_str());
+        return EResourceLocation::kAbsolutePath;
+      }
+    }
+
     const auto resource = linux_paths::FindResource(bundlePath.Get(), name);
+    if (!resource.empty())
+    {
+      result.Set(resource.c_str());
+      return EResourceLocation::kAbsolutePath;
+    }
+  }
+
+  // Upstream iPlug2 convention fallback: <modulePath>.resources/[type/]<name>
+  std::filesystem::path modulePath;
+  void* symbol = pHInstance ? pHInstance : reinterpret_cast<void*>(&IPlugPathsDladdrAnchor);
+  if (ModuleFilePath(symbol, modulePath))
+  {
+    const std::filesystem::path sidecarDir(modulePath.string() + ".resources");
+    if (CStringHasContents(type))
+    {
+      const auto typedResource = linux_paths::FindResource(sidecarDir / type, name);
+      if (!typedResource.empty())
+      {
+        result.Set(typedResource.c_str());
+        return EResourceLocation::kAbsolutePath;
+      }
+    }
+    const auto resource = linux_paths::FindResource(sidecarDir, name);
     if (!resource.empty())
     {
       result.Set(resource.c_str());

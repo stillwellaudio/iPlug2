@@ -20,18 +20,23 @@
     #elif defined IGRAPHICS_GL3
       #include <OpenGL/gl3.h>
       #define NANOVG_GL3_IMPLEMENTATION
-    #else
-      #error Define either IGRAPHICS_GL2 or IGRAPHICS_GL3 for IGRAPHICS_NANOVG with OS_MAC
+    #elif defined IGRAPHICS_GLES2
+      #include <libGLESv2/angle_gl.h>
+      #define NANOVG_GLES2_IMPLEMENTATION
+    #elif defined IGRAPHICS_GLES3
+      #include <libGLESv2/angle_gl.h>
+      #define NANOVG_GLES3_IMPLEMENTATION
     #endif
   #elif defined OS_IOS
-//    #if defined IGRAPHICS_GLES2
-//      #define NANOVG_GLES2_IMPLEMENTATION
-//    #elif defined IGRAPHICS_GLES3
-//      #define NANOVG_GLES2_IMPLEMENTATION
-//    #else
-//      #error Define either IGRAPHICS_GLES2 or IGRAPHICS_GLES3 when using IGRAPHICS_GL and IGRAPHICS_NANOVG with OS_IOS
-//    #endif
-    #error NOT IMPLEMENTED
+    #if defined IGRAPHICS_GLES2
+      #include <libGLESv2/angle_gl.h>
+      #define NANOVG_GLES2_IMPLEMENTATION
+    #elif defined IGRAPHICS_GLES3
+      #include <libGLESv2/angle_gl.h>
+      #define NANOVG_GLES3_IMPLEMENTATION
+    #else
+      #error Define either IGRAPHICS_GLES2 or IGRAPHICS_GLES3 for IGRAPHICS_NANOVG with OS_IOS
+    #endif
   #elif defined OS_WIN
     #pragma comment(lib, "opengl32.lib")
     #if defined IGRAPHICS_GL2
@@ -42,7 +47,13 @@
       #error Define either IGRAPHICS_GL2 or IGRAPHICS_GL3 when using IGRAPHICS_GL and IGRAPHICS_NANOVG with OS_WIN
     #endif
   #elif defined OS_LINUX
-    #error NOT IMPLEMENTED
+    #if defined IGRAPHICS_GL2
+      #define NANOVG_GL2_IMPLEMENTATION
+    #elif defined IGRAPHICS_GL3
+      #define NANOVG_GL3_IMPLEMENTATION
+    #else
+      #error "Define either IGRAPHICS_GL2 or IGRAPHICS_GL3 when using IGRAPHICS_NANOVG with OS_LINUX"
+    #endif
   #elif defined OS_WEB
     #if defined IGRAPHICS_GLES2
       #define NANOVG_GLES2_IMPLEMENTATION
@@ -308,12 +319,23 @@ IBitmap IGraphicsNanoVG::LoadBitmap(const char* name, int nStates, bool framesAr
   return IBitmap(pAPIBitmap, nStates, framesAreHorizontal, name);
 }
 
+void IGraphicsNanoVG::ReleaseBitmap(const IBitmap& bitmap)
+{
+  if (!bitmap.IsValid())
+    return;
+
+  ScopedGLContext scopedGLCtx {this};
+  StaticStorage<APIBitmap>::Accessor storage(mBitmapCache);
+  storage.Remove(bitmap.GetAPIBitmap());
+}
+
 APIBitmap* IGraphicsNanoVG::LoadAPIBitmap(const char* fileNameOrResID, int scale, EResourceLocation location, const char* ext)
 {
   int idx = 0;
   int nvgImageFlags = 0;
   
-#ifdef OS_IOS
+  // Preloaded textures are only supported with Metal, not ANGLE/GLES
+#if defined OS_IOS && defined IGRAPHICS_METAL
   if (location == EResourceLocation::kPreloadedTexture)
   {
     idx = mnvgCreateImageFromHandle(mVG, gTextureMap[fileNameOrResID], nvgImageFlags);
@@ -482,14 +504,27 @@ void IGraphicsNanoVG::DrawResize()
   ScopedGLContext scopedGLCtx {this};
 
   if (mMainFrameBuffer != nullptr)
+  {
     nvgDeleteFramebuffer(mMainFrameBuffer);
+    mMainFrameBuffer = nullptr;
+  }
   
   if (mVG)
   {
-    mMainFrameBuffer = nvgCreateFramebuffer(mVG, WindowWidth() * GetScreenScale(), WindowHeight() * GetScreenScale(), 0);
+#if defined OS_LINUX && defined IGRAPHICS_GL
+    // Flush and sync all pending GL commands, and drain any accumulated GL
+    // errors, before creating the FBO. On llvmpipe/Xwayland, NanoVG shader
+    // setup and font loading leave stale GL error state that causes
+    // glCheckFramebufferStatus to fail unless cleared first.
+    glFinish();
+    while (glGetError() != GL_NO_ERROR) {}
+#endif
+    int w = (int)(WindowWidth() * GetScreenScale());
+    int h = (int)(WindowHeight() * GetScreenScale());
+    mMainFrameBuffer = nvgCreateFramebuffer(mVG, w, h, 0);
   
     if (mMainFrameBuffer == nullptr)
-      DBGMSG("Could not init FBO.\n");
+      DBGMSG("Could not init FBO (w=%d h=%d).\n", w, h);
   }
 }
 
@@ -502,7 +537,7 @@ void IGraphicsNanoVG::BeginFrame()
     glViewport(0, 0, WindowWidth() * GetScreenScale(), WindowHeight() * GetScreenScale());
     glClearColor(0.f, 0.f, 0.f, 0.f);
     glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT | GL_STENCIL_BUFFER_BIT);
-  #if defined OS_MAC
+  #if defined OS_MAC || defined OS_IOS
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &mInitialFBO); // stash apple fbo
   #endif
 #endif
@@ -514,6 +549,17 @@ void IGraphicsNanoVG::BeginFrame()
 void IGraphicsNanoVG::EndFrame()
 {
   nvgEndFrame(mVG); // end main frame buffer update
+
+  // When the FBO is unavailable (e.g. llvmpipe/Xwayland software renderer),
+  // BeginFrame rendered directly to the window framebuffer, so no compositing
+  // pass is needed.  Skip the second nvgBeginFrame/EndFrame entirely.
+  if (mMainFrameBuffer == nullptr)
+  {
+    mInDraw = false;
+    ClearFBOStack();
+    return;
+  }
+
   nvgBindFramebuffer(nullptr);
   nvgBeginFrame(mVG, WindowWidth(), WindowHeight(), GetScreenScale());
   
@@ -528,7 +574,7 @@ void IGraphicsNanoVG::EndFrame()
   nvgFill(mVG);
   nvgRestore(mVG);
   
-#if defined OS_MAC && defined IGRAPHICS_GL
+#if (defined OS_MAC || defined OS_IOS) && defined IGRAPHICS_GL
   glBindFramebuffer(GL_FRAMEBUFFER, mInitialFBO); // restore apple fbo
 #endif
 

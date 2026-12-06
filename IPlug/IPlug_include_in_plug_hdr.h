@@ -51,6 +51,12 @@
 #elif defined WEB_API
   #include "IPlugWeb.h"
   #define PLUGIN_API_BASE IPlugWeb
+#elif defined WASM_DSP_API
+  #include "IPlugWasmDSP.h"
+  #define PLUGIN_API_BASE IPlugWasmDSP
+#elif defined WASM_UI_API
+  #include "IPlugWasmUI.h"
+  #define PLUGIN_API_BASE IPlugWasmUI
 #elif defined VST3_API
   #define IPLUG_VST3
   #include "IPlugVST3.h"
@@ -267,6 +273,22 @@ END_IPLUG_NAMESPACE
   #ifndef VST3_SUBCATEGORY
     #pragma message WARN("VST3_SUBCATEGORY not defined, setting to other")
     #define VST3_SUBCATEGORY "Other"
+  #endif
+#endif
+
+#ifdef ARA_API
+  #ifndef VST3_API
+    #error ARA_API must be defined alongside VST3_API - ARA is an extension of a single component VST3 plug-in, not a standalone format
+  #endif
+
+  #ifndef ARA_FACTORY_ID
+    #pragma message WARN("ARA_FACTORY_ID not defined, using default based on bundle ID")
+    #define ARA_FACTORY_ID BUNDLE_DOMAIN "." BUNDLE_MFR "." BUNDLE_NAME ".arafactory"
+  #endif
+
+  #ifndef ARA_DOC_ARCHIVE_ID
+    #pragma message WARN("ARA_DOC_ARCHIVE_ID not defined, using default based on bundle ID")
+    #define ARA_DOC_ARCHIVE_ID BUNDLE_DOMAIN "." BUNDLE_MFR "." BUNDLE_NAME ".aradocumentarchive.1"
   #endif
 #endif
 

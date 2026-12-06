@@ -77,6 +77,7 @@ class ITextEntryControl;
 class ICornerResizerControl;
 class IFPSDisplayControl;
 class IBubbleControl;
+class IGraphicsAccessibility;
 
 /**  The lowest level base class of an IGraphics context */
 class IGraphics
@@ -832,12 +833,12 @@ public:
     return oldCursorType;
   }
 
-  /** Call to force end text entry (will cancel any half input text \todo check) */
+  /** Call to force end text entry (will cancel any partial text input) */
   virtual void ForceEndUserEdit() = 0;
     
   /** Open a new platform view for this graphics context
-   * @param pParentWnd void pointer to parent platform window or view handle (if applicable) \todo check
-   * @return void pointer to newly created IGraphics platform view */
+   * @param pParentWnd Pointer to parent platform window or view handle (HWND on Windows, NSView* on macOS)
+   * @return Pointer to the newly created IGraphics platform view */
   virtual void* OpenWindow(void* pParentWnd) = 0;
 
   /** Close the platform view for this graphics context */
@@ -871,7 +872,7 @@ public:
    * @return /c true on success */
   virtual bool InitiateExternalFileDragDrop(const char* path, const IRECT& iconBounds) { return false; };
 
-  /** Call this if you modify control tool tips at runtime. \todo explain */
+  /** Call this if you modify control tool tips at runtime to refresh the platform tooltip state */
   virtual void UpdateTooltips() = 0;
 
   /** Pop up a modal platform message box dialog.
@@ -902,11 +903,11 @@ public:
    * @return /c true if prompt completed successfully */
   virtual bool PromptForColor(IColor& color, const char* str = "", IColorPickerHandlerFunc func = nullptr) = 0;
 
-  /** Open a URL in the platform’s default browser
+  /** Open a URL in the platform's default browser
    * @param url CString specifying the URL to open
-   * @param msgWindowTitle \todo ?
-   * @param confirmMsg \todo ?
-   * @param errMsgOnFailure \todo ?
+   * @param msgWindowTitle Title for any confirmation dialog (platform-specific)
+   * @param confirmMsg Confirmation message to display before opening (platform-specific)
+   * @param errMsgOnFailure Error message to display on failure (platform-specific)
    * @return /c true on success */
   virtual bool OpenURL(const char* url, const char* msgWindowTitle = 0, const char* confirmMsg = 0, const char* errMsgOnFailure = 0) = 0;
 
@@ -1080,15 +1081,16 @@ public:
   /** @return A draw scale within the configured UI scaling limits. */
   float ConstrainDrawScale(float scale) const { return Clip(scale, mMinScale, mMaxScale); }
   
-  /** \todo detailed description of how this works
+  /** Resizes the graphics context to new dimensions and scale
    * @param w New width in pixels
    * @param h New height in pixels
    * @param scale New scale ratio
-   * @param needsPlatformResize This should be true for a "manual" resize from the plug-in UI and false
-   * if being called from IEditorDelegate::OnParentWindowResize(), in order to avoid feedback */
+   * @param needsPlatformResize Set true for manual resize from plug-in UI, false when called from
+   * IEditorDelegate::OnParentWindowResize() to avoid feedback loops */
   void Resize(int w, int h, float scale, bool needsPlatformResize = true);
   
-  /** Enables strict drawing mode. \todo explain strict drawing
+  /** Enables strict drawing mode. When enabled, only dirty controls are redrawn.
+   * When disabled, all controls are redrawn on each frame.
    * @param strict Set /c true to enable strict drawing mode */
   void SetStrictDrawing(bool strict);
 
@@ -1231,6 +1233,9 @@ public:
 
   /**@return \c true if live edit mode is enabled */
   bool LiveEditEnabled() const { return mLiveEdit != nullptr; }
+
+  /** Set a callback for JSON live edit events */
+  void SetLiveEditEventFunc(ILiveEditEventFunc func) { mLiveEditEventFunc = func; }
   
   /** Returns an IRECT that represents the entire UI bounds
    * This is useful for programatically arranging UI elements by slicing up the IRECT using the various IRECT methods
@@ -1248,6 +1253,47 @@ public:
   /** Set a function that is called when key presses are not intercepted by any controls
    * @param keyHandlerFunc A std::function conforming to IKeyHandlerFunc  */
   void SetKeyHandlerFunc(IKeyHandlerFunc func) { mKeyHandlerFunc = func; }
+  
+  /** Get the KeyHandlerFunc if set */
+  IKeyHandlerFunc GetKeyHandlerFunc() { return mKeyHandlerFunc; }
+
+  /** Set a function that is offered files dropped anywhere on the UI, before the control under the drop point
+   * @param func A std::function conforming to IDropHandlerFunc. Return true if it handled the drop, so the control doesn't get it */
+  void SetDropHandlerFunc(IDropHandlerFunc func) { mDropHandlerFunc = func; }
+
+  /** Enable/disable keyboard navigation. When enabled, the tab key moves the keyboard focus between controls, and the arrow, page up/down, home/end, space and return keys operate the control that has the focus.
+   * Keyboard navigation is enabled by default if IGRAPHICS_ACCESSKIT is defined, otherwise it is disabled by default.
+   * @param enable Set \c true to enable keyboard navigation */
+  void EnableKeyboardNavigation(bool enable = true);
+
+  /** @return \c true if keyboard navigation is enabled */
+  bool KeyboardNavigationEnabled() const { return mKeyboardNavEnabled; }
+
+  /** Give a control the keyboard focus
+   * @param pControl The control that should have the keyboard focus, or nullptr to clear the focus
+   * @param nodeIdx For controls that have multiple accessible nodes, the index of the node that should have the focus \see IControl::GetAccessibleNodes()
+   * @param showFocusRing Set \c true to draw a focus ring around the control */
+  void SetKeyboardFocus(IControl* pControl, int nodeIdx = 0, bool showFocusRing = true);
+
+  /** Get the control that has the keyboard focus
+   * @param pNodeIdx Optional pointer to an int, to receive the index of the accessible node that has the focus
+   * @return The control that has the keyboard focus, or nullptr */
+  IControl* GetKeyboardFocus(int* pNodeIdx = nullptr);
+
+  /** Make a control modal, e.g. a dialog or an overlay. While a control is modal, only it and its children (see IControl::GetParent()) can take the keyboard focus, receive key presses and be reached by assistive technology, which is told that the control is modal.
+   * If the keyboard focus is elsewhere it is cleared. Mouse input is not affected.
+   * The modal control is cleared automatically if it is removed. N.B. hiding the control does not clear it, so call SetModalControl(nullptr) when it is dismissed
+   * @param pControl The control that should be modal, or nullptr for no modal control */
+  void SetModalControl(IControl* pControl);
+
+  /** @return The modal control, or nullptr if there isn't one \see SetModalControl() */
+  IControl* GetModalControl();
+
+  /** @return \c true if there is no modal control, or if the control is the modal control or one of its children */
+  bool ControlIsInModalScope(IControl* pControl);
+
+  /** Set the color of the focus ring that is drawn around the control that has the keyboard focus */
+  void SetFocusRingColor(const IColor& color) { mFocusRingColor = color; SetAllControlsDirty(); }
 
   /** A helper to set the IGraphics KeyHandlerFunc in order to make an instrument playable via QWERTY keys
    * @param func A function to do something when a MIDI message is triggered */
@@ -1265,21 +1311,25 @@ public:
 
 private:
   
-  /** \todo */
+  /** Called to perform platform-specific resize operations
+   * @param parentHasResized True if the parent window has already been resized */
   virtual void PlatformResize(bool parentHasResized) {}
   
-  /** \todo */
+  /** Called to update the drawing surface after a resize */
   virtual void DrawResize() {}
-  
+
+  /** Called at the very end of Resize() */
+  virtual void PostResize() {}
+
   /** Draw a region of the graphics (redrawing all contained items)
-   * @param bounds \todo
-   * @param scale \todo */
+   * @param bounds The rectangular region to redraw
+   * @param scale The current draw scale */
   void Draw(const IRECT& bounds, float scale);
   
-  /** \todo
-   * @param pControl \todo
-   * @param bounds \todo
-   * @param scale \todo */
+  /** Draws a single control within the specified bounds
+   * @param pControl Pointer to the control to draw
+   * @param bounds The clipping bounds for the draw operation
+   * @param scale The current draw scale */
   void DrawControl(IControl* pControl, const IRECT& bounds, float scale);
   
   /** Shows a pop up/contextual menu in relation to a rectangular region of the graphics context
@@ -1575,7 +1625,7 @@ public:
   /** @param x The X coordinate at which the mouse event occurred
    * @param y The Y coordinate at which the mouse event occurred
    * @param mod IMouseMod struct contain information about the modifiers held
-   * @param delta Delta value \todo explain
+   * @param delta Scroll amount (positive = up/forward, negative = down/backward)
    * @return /c true on handled */
   bool OnMouseWheel(float x, float y, const IMouseMod& mod, float delta);
 
@@ -1717,7 +1767,7 @@ public:
    * @param name CString name to associate with the SVG
    * @param pData Pointer to the SVG file data
    * @param dataSize Size (in bytes) of the data at \c pData
-   * @param units \todo
+   * @param units The length units used in the SVG (e.g. "px", "pt", "mm")
    * @param dpi The dots per inch of the SVG file
    * @return An ISVG representing the image */
   virtual ISVG LoadSVG(const char* name, const void* pData, int dataSize, const char* units = "px", float dpi = 72.f);
@@ -1742,6 +1792,9 @@ public:
   void ClearGestureRegions();
 
 protected:
+  /** Apply the configured drawing-scale limits. */
+  float ConstrainDrawScale(float scale) const { return Clip(scale, mMinScale, mMaxScale); }
+
   /** Drawing API method to load a bitmap, called internally
    * @param fileNameOrResID A CString absolute path or resource ID
    * @param scale Integer to identify the scale of the resource, for multi-scale bitmaps
@@ -1762,7 +1815,7 @@ protected:
    * @param width The desired width
    * @param height The desired height
    * @param scale The scale in relation to 1:1 pixels
-   * @param drawScale \todo
+   * @param drawScale The current draw scale for the graphics context
    * @param cacheable Used to make sure the underlying bitmap can be shared between plug-in instances
    * @return APIBitmap* The new API Bitmap */
   virtual APIBitmap* CreateAPIBitmap(int width, int height, float scale, double drawScale, bool cacheable = false) = 0;
@@ -1779,51 +1832,51 @@ protected:
   /** @return bool \c true if the drawing backend flips images (e.g. OpenGL) */
   virtual bool FlippedBitmap() const = 0;
 
-  /** Search for a bitmap image resource matching the target scale 
-   * @param fileName \todo
-   * @param type \todo 
-   * @param result \todo
-   * @param targetScale \todo
-   * @param sourceScale \todo
-   * @return EResourceLocation \todo */
+  /** Search for a bitmap image resource matching the target scale
+   * @param fileName The base filename to search for
+   * @param type The file extension (e.g. "png", "jpg")
+   * @param result Output string to receive the found resource path
+   * @param targetScale The desired scale factor to find
+   * @param sourceScale Output parameter set to the actual scale of the found resource
+   * @return EResourceLocation::kNotFound if not found, kAbsolutePath for file system paths, or kWinBinary/kPreloadedTexture for embedded resources */
   EResourceLocation SearchImageResource(const char* fileName, const char* type, WDL_String& result, int targetScale, int& sourceScale);
 
   /** Search the static storage cache for a bitmap image resource matching the target scale
-   * @param fileName \todo
-   * @param targetScale \todo
-   * @param sourceScale \todo
-   * @return  pointer to the bitmap in the cache,  or null pointer if not found */
+   * @param fileName The filename key to search for
+   * @param targetScale The desired scale factor
+   * @param sourceScale Output parameter set to the actual scale of the found bitmap
+   * @return Pointer to the bitmap in the cache, or nullptr if not found */
   APIBitmap* SearchBitmapInCache(const char* fileName, int targetScale, int& sourceScale);
 
-  /** \todo
-   * @param text \todo
-   * @param str \todo
-   * @param bounds \todo
-   * @return The width of the text */
+  /** Internal method to measure text dimensions
+   * @param text The text style to use for measurement
+   * @param str The string to measure
+   * @param bounds Output rectangle updated with the measured text bounds
+   * @return The width of the measured text */
   virtual float DoMeasureText(const IText& text, const char* str, IRECT& bounds) const = 0;
     
-  /** \todo
-   * @param text \todo
-   * @param str \todo
-   * @param bounds \todo
-   * @param pBlend \todo */
+  /** Internal method to draw text
+   * @param text The text style to use for drawing
+   * @param str The string to draw
+   * @param bounds The bounding rectangle for the text
+   * @param pBlend Optional blend mode */
   virtual void DoDrawText(const IText& text, const char* str, const IRECT& bounds, const IBlend* pBlend = nullptr) = 0;
 
-  /** \todo
-   * @param text \todo
-   * @param bounds \todo
-   * @param rect \todo */
+  /** Measures text bounds accounting for rotation
+   * @param text The text style containing rotation angle
+   * @param bounds The original bounding rectangle
+   * @param rect Output rectangle updated with rotated text bounds */
   void DoMeasureTextRotation(const IText& text, const IRECT& bounds, IRECT& rect) const;
   
-  /** \todo
-   * @param text \todo
-   * @param bounds \todo
-   * @param rect \todo
-   * @param tx \todo
-   * @param ty \todo */
+  /** Calculates rotation parameters for text drawing
+   * @param text The text style containing rotation angle
+   * @param bounds The bounding rectangle for the text
+   * @param rect The text measurement rectangle
+   * @param tx Output x translation for rotation center
+   * @param ty Output y translation for rotation center */
   void CalculateTextRotation(const IText& text, const IRECT& bounds, IRECT& rect, double& tx, double& ty) const;
   
-  /** @return float \todo */
+  /** @return The combined scale factor for backing pixels (screen scale * draw scale) */
   virtual float GetBackingPixelScale() const { return GetScreenScale() * GetDrawScale(); };
 
   IMatrix GetTransformMatrix() const { return mTransform; }
@@ -1834,6 +1887,14 @@ private:
   {
     mMouseOver = nullptr;
     mMouseOverIdx = -1;
+  }
+
+  bool HasLiveEditEventFunc() const { return static_cast<bool>(mLiveEditEventFunc); }
+
+  void EmitLiveEditEvent(const char* eventJson) const
+  {
+    if (mLiveEditEventFunc)
+      mLiveEditEventFunc(eventJson);
   }
   
   WDL_PtrList<IControl> mControls;
@@ -1887,15 +1948,46 @@ private:
   bool mResizingInProcess = false;
   bool mLayoutOnResize = false;
   bool mEnableMultiTouch = false;
+  IControl* mKeyboardFocus = nullptr; // N.B. use GetKeyboardFocus(), which checks that the control still exists
+  int mKeyboardFocusNodeIdx = 0;
+  IControl* mModalControl = nullptr; // N.B. use GetModalControl(), which checks that the control still exists
+  bool mFocusRingVisible = false;
+#ifdef IGRAPHICS_ACCESSKIT
+  bool mKeyboardNavEnabled = true;
+#else
+  bool mKeyboardNavEnabled = false;
+#endif
+  IColor mFocusRingColor = IColor(255, 0, 122, 255);
+  // Native Linux host windows resize the layout unless a mode is explicitly
+  // selected with AttachCornerResizer(), including for docked REAPER editors.
+#ifdef OS_LINUX
+  EUIResizerMode mGUISizeMode = EUIResizerMode::Size;
+#else
   EUIResizerMode mGUISizeMode = EUIResizerMode::Scale;
+#endif
   float mPendingControlDrawScale = 0.f;
   bool mResizeIsShiftDragging = false;
   double mPrevTimestamp = 0.;
   IKeyHandlerFunc mKeyHandlerFunc = nullptr;
+  IDropHandlerFunc mDropHandlerFunc = nullptr;
   IDisplayTickFunc mDisplayTickFunc = nullptr;
   IUIAppearanceChangedFunc mAppearanceChangedFunc = nullptr;
+  ILiveEditEventFunc mLiveEditEventFunc = nullptr;
   
+  /** Handle a key press for keyboard navigation @return \c true if the key press was handled */
+  bool OnKeyboardNavigation(const IKeyPress& key);
+
+  /** Move the keyboard focus to the next or previous focusable control @return \c true if the focus was moved */
+  bool MoveKeyboardFocus(bool forwards);
+
+  /** Draw the keyboard focus ring, if it intersects with the bounds */
+  void DrawFocusRing(const IRECT& bounds);
+
 protected:
+#ifdef IGRAPHICS_ACCESSKIT
+  /** Created by the platform class when the window is opened, if the platform is supported */
+  std::unique_ptr<IGraphicsAccessibility> mAccessibility;
+#endif
   IGEditorDelegate* mDelegate;
   bool mCursorHidden = false;
   bool mCursorLock = false;

@@ -17,6 +17,9 @@
  * @copydoc IPlugCLAP
  */
 
+#include <atomic>
+#include <memory>
+
 #include "IPlugAPIBase.h"
 #include "IPlugProcessor.h"
 #include "plugin.hh"
@@ -85,6 +88,7 @@ class IPlugCLAP : public IPlugAPIBase
   
 public:
   IPlugCLAP(const InstanceInfo& info, const Config& config);
+  ~IPlugCLAP() override;
 
   // clap-helpers exposes log(severity, message) as a public base member. Keep
   // that helper from hiding the standard math overload in plug-in methods.
@@ -95,6 +99,7 @@ public:
   void BeginInformHostOfParamChange(int idx) override;
   void InformHostOfParamChange(int idx, double normalizedValue) override;
   void EndInformHostOfParamChange(int idx) override;
+  void InformHostOfParameterDetailsChange() override;
   bool EditorResize(int viewWidth, int viewHeight) override;
   
   // IPlugProcessor
@@ -189,6 +194,9 @@ private:
   bool guiGetSize(uint32_t* pWidth, uint32_t* pHeight) noexcept override;
   
   bool guiCanResize() const noexcept override;
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+  bool guiGetResizeHints(clap_gui_resize_hints_t* pHints) noexcept override;
+#endif
   bool guiAdjustSize(uint32_t* pWidth, uint32_t* pHeight) noexcept override;
   bool guiSetSize(uint32_t width, uint32_t height) noexcept override;
 
@@ -199,6 +207,30 @@ private:
   // Helper to attach GUI Windows
   virtual bool GUIWindowAttach(void* parent) noexcept;
   bool OpenGUIWindow() noexcept;
+
+#if defined OS_LINUX
+  void onMainThread() noexcept override;
+  std::atomic<bool> mLinuxIdlePending{false};
+#if defined WEBVIEW_EDITOR_DELEGATE
+  std::unique_ptr<Timer> mWebViewTimer;
+  std::atomic<bool> mWebViewPending{false};
+#endif
+#endif
+
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+  // clap_plugin_timer_support + clap_plugin_posix_fd_support (Linux only)
+  bool implementsTimerSupport() const noexcept override { return true; }
+  void onTimer(clap_id timerId) noexcept override;
+  bool implementsPosixFdSupport() const noexcept override { return true; }
+  void onPosixFd(int fd, clap_posix_fd_flags_t flags) noexcept override;
+  bool RegisterLinuxHostCallbacks() noexcept;
+  void UnregisterLinuxHostCallbacks() noexcept;
+  void CheckLinuxGuiClosed() noexcept;
+  clap_id mLinuxTimerId = CLAP_INVALID_ID;
+  int mLinuxFd = -1;
+  std::unique_ptr<Timer> mLinuxGuiTimer;
+  std::atomic<bool> mLinuxCallbackPending{false};
+#endif
 
   // Parameter flushing from GUI
   void FlushParamsIfNeeded();
@@ -240,6 +272,7 @@ private:
   bool mLatencyUpdate = false;
   bool mLatencyRestartRequested = false;
   int mPendingLatency = 0;
+  bool mParamsRescanAllPending = false; // a full parameter rescan has to wait until the plug-in is deactivated
   
   void* mWindow = nullptr;
   bool mGUIOpen = false;

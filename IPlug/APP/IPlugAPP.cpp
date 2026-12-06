@@ -10,6 +10,15 @@
 
 #include "IPlugAPP.h"
 #include "IPlugAPP_host.h"
+#include <cstdio>
+#include <cmath>
+
+#ifdef OS_LINUX
+#include "IPlugSWELLTimer.h"
+#if defined WEBVIEW_EDITOR_DELEGATE
+extern "C" void IPlugLinuxWebViewPump();
+#endif
+#endif
 
 #if defined OS_MAC || defined OS_LINUX
 #include <IPlugSWELL.h>
@@ -34,16 +43,28 @@ IPlugAPP::IPlugAPP(const InstanceInfo& info, const Config& config)
 
   SetBlockSize(DEFAULT_BLOCK_SIZE);
   
+#ifdef OS_LINUX
+  mTimer.reset(SWELLTimer::Create([this](Timer&) {
+#ifndef NO_IGRAPHICS
+    CloseWindowIfRequested();
+#endif
+    OnTimer();
+#if defined WEBVIEW_EDITOR_DELEGATE
+    IPlugLinuxWebViewPump();
+#endif
+  }, IDLE_TIMER_RATE));
+#else
   CreateTimer();
+#endif
 }
 
 bool IPlugAPP::EditorResize(int viewWidth, int viewHeight)
 {
   bool parentResized = false;
-    
+  
   if (viewWidth != GetEditorWidth() || viewHeight != GetEditorHeight())
   {
-    #if defined OS_MAC || defined NO_IGRAPHICS 
+    #if defined OS_MAC || defined OS_LINUX || defined NO_IGRAPHICS
     RECT rcClient, rcWindow;
     POINT ptDiff;
     
@@ -58,15 +79,27 @@ bool IPlugAPP::EditorResize(int viewWidth, int viewHeight)
     #ifdef OS_WIN
     flags = SWP_NOMOVE;
     float ss = GetScaleForHWND(gHWND);
+    #elif defined OS_LINUX
+    flags = SWP_NOMOVE | SWP_NOZORDER;
+    float ss = 1.f;
+    // Convert editor units to the container's GDK units (see ResolveLinuxScreenScale).
+    const float containerScale = IPlugAPPHost::ResolveLinuxScreenScale(gHWND);
+    const int containerWidth = static_cast<int>(std::lround(viewWidth * containerScale));
+    const int containerHeight = static_cast<int>(std::lround(viewHeight * containerScale));
     #else
     float ss = 1.f;
     #endif
     
+    #ifndef OS_LINUX
+    const int containerWidth = viewWidth;
+    const int containerHeight = viewHeight;
+    #endif
+
     SetWindowPos(gHWND, 0,
                  static_cast<LONG>(rcWindow.left * ss),
-                 static_cast<LONG>((rcWindow.bottom - viewHeight - ptDiff.y) * ss),
-                 static_cast<LONG>((viewWidth + ptDiff.x) * ss),
-                 static_cast<LONG>((viewHeight + ptDiff.y) * ss), flags);
+                 static_cast<LONG>((rcWindow.bottom - containerHeight - ptDiff.y) * ss),
+                 static_cast<LONG>((containerWidth + ptDiff.x) * ss),
+                 static_cast<LONG>((containerHeight + ptDiff.y) * ss), flags);
     parentResized = true;
     #endif
     
@@ -84,7 +117,7 @@ bool IPlugAPP::SendMidiMsg(const IMidiMsg& msg)
 //    uint8_t status;
 //
 //    // if the midi channel out filter is set, reassign the status byte appropriately
-//    if(mAppHost->mMidiOutChannel > -1)
+//    if (mAppHost->mMidiOutChannel > -1)
 //      status = mAppHost->mMidiOutChannel-1 | ((uint8_t) msg.StatusMsg() << 4) ;
 
     std::vector<uint8_t> message;
@@ -126,12 +159,44 @@ void IPlugAPP::SendSysexMsgFromUI(const ISysEx& msg)
 
 void IPlugAPP::AppProcess(double** inputs, double** outputs, int nFrames)
 {
-  SetChannelConnections(ERoute::kInput, 0, MaxNChannels(ERoute::kInput), !IsInstrument()); //TODO: go elsewhere - enable inputs
-  SetChannelConnections(ERoute::kOutput, 0, MaxNChannels(ERoute::kOutput), true); //TODO: go elsewhere
-  AttachBuffers(ERoute::kInput, 0, NChannelsConnected(ERoute::kInput), inputs, GetBlockSize());
-  AttachBuffers(ERoute::kOutput, 0, NChannelsConnected(ERoute::kOutput), outputs, GetBlockSize());
-  
-  if(mMidiMsgsFromCallback.ElementsAvailable())
+  // Inputs the user hasn't routed a device channel to are null, and disconnected, so that the plug-in
+  // can tell (IsChannelConnected). Their buffers are zeroed. Outputs are always connected
+  const int nInputs = MaxNChannels(ERoute::kInput);
+  bool allInputsConnected = true;
+
+  for (int i = 0; i < nInputs; i++)
+  {
+    const bool connected = inputs[i] != nullptr;
+    allInputsConnected &= connected;
+
+    if (IsChannelConnected(ERoute::kInput, i) != connected)
+      SetChannelConnections(ERoute::kInput, i, 1, connected);
+  }
+
+  if (!allInputsConnected)
+    ZeroScratchBuffers();
+
+  for (int i = 0; i < nInputs; i++)
+  {
+    if (inputs[i])
+      AttachBuffers(ERoute::kInput, i, 1, &inputs[i], GetBlockSize());
+  }
+
+  SetChannelConnections(ERoute::kOutput, 0, MaxNChannels(ERoute::kOutput), true);
+  AttachBuffers(ERoute::kOutput, 0, MaxNChannels(ERoute::kOutput), outputs, GetBlockSize());
+
+  // A MIDI input was closed or disconnected: stop notes it started
+  if (mAppHost->mSendAllNotesOff.exchange(false))
+  {
+    for (int chan = 0; chan < 16; chan++)
+    {
+      IMidiMsg msg;
+      msg.MakeControlChangeMsg(IMidiMsg::kAllNotesOff, 0., chan);
+      ProcessMidiMsg(msg);
+    }
+  }
+
+  if (mMidiMsgsFromCallback.ElementsAvailable())
   {
     IMidiMsg msg;
     
@@ -142,7 +207,7 @@ void IPlugAPP::AppProcess(double** inputs, double** outputs, int nFrames)
     }
   }
   
-  if(mSysExMsgsFromCallback.ElementsAvailable())
+  if (mSysExMsgsFromCallback.ElementsAvailable())
   {
     SysExData data;
     
@@ -154,7 +219,7 @@ void IPlugAPP::AppProcess(double** inputs, double** outputs, int nFrames)
     }
   }
   
-  if(mMidiMsgsFromEditor.ElementsAvailable())
+  if (mMidiMsgsFromEditor.ElementsAvailable())
   {
     IMidiMsg msg;
 

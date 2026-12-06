@@ -614,7 +614,7 @@ void IPluginBase::DumpMakePresetSrc(const char* filename) const
   {
     sDumped = true;
     int i, n = NParams();
-    FILE* fp = fopenUTF8(filename, "a");
+    FILE* fp = fopen(filename, "a");
     
     if (!fp)
       return;
@@ -658,7 +658,7 @@ void IPluginBase::DumpMakePresetFromNamedParamsSrc(const char* filename, const c
   {
     sDumped = true;
     int i, n = NParams();
-    FILE* fp = fopenUTF8(filename, "a");
+    FILE* fp = fopen(filename, "a");
     
     if (!fp)
       return;
@@ -695,7 +695,7 @@ void IPluginBase::DumpMakePresetFromNamedParamsSrc(const char* filename, const c
 
 void IPluginBase::DumpPresetBlob(const char* filename) const
 {
-  FILE* fp = fopenUTF8(filename, "a");
+  FILE* fp = fopen(filename, "a");
   
   if (!fp)
     return;
@@ -722,7 +722,7 @@ bool IPluginBase::SavePresetAsFXP(const char* file) const
 {
   if (CStringHasContents(file))
   {
-    FILE* fp = fopenUTF8(file, "wb");
+    FILE* fp = fopen(file, "wb");
     
     IByteChunk pgm;
     
@@ -795,7 +795,7 @@ bool IPluginBase::SaveBankAsFXB(const char* file) const
 {
   if (CStringHasContents(file))
   {
-    FILE* fp = fopenUTF8(file, "wb");
+    FILE* fp = fopen(file, "wb");
     
     IByteChunk bnk;
     
@@ -900,7 +900,7 @@ bool IPluginBase::LoadPresetFromFXP(const char* file)
 {
   if (CStringHasContents(file))
   {
-    FILE* fp = fopenUTF8(file, "rb");
+    FILE* fp = fopen(file, "rb");
     
     if (fp)
     {
@@ -911,10 +911,19 @@ bool IPluginBase::LoadPresetFromFXP(const char* file)
       fileSize = ftell(fp);
       rewind(fp);
       
+      if (fileSize <= 0) // ftell error (-1) or empty file: nothing valid to parse
+      {
+        fclose(fp);
+        return false;
+      }
+
       pgm.Resize((int) fileSize);
-      fread(pgm.GetData(), fileSize, 1, fp);
+      const bool readOK = fread(pgm.GetData(), fileSize, 1, fp) == 1;
       
       fclose(fp);
+
+      if (!readOK)
+        return false;
       
       int pos = 0;
       
@@ -991,7 +1000,7 @@ bool IPluginBase::LoadBankFromFXB(const char* file)
 {
   if (CStringHasContents(file))
   {
-    FILE* fp = fopenUTF8(file, "rb");
+    FILE* fp = fopen(file, "rb");
     
     if (fp)
     {
@@ -1002,10 +1011,19 @@ bool IPluginBase::LoadBankFromFXB(const char* file)
       fileSize = ftell(fp);
       rewind(fp);
       
+      if (fileSize <= 0) // ftell error (-1) or empty file: nothing valid to parse
+      {
+        fclose(fp);
+        return false;
+      }
+
       bnk.Resize((int) fileSize);
-      fread(bnk.GetData(), fileSize, 1, fp);
+      const bool readOK = fread(bnk.GetData(), fileSize, 1, fp) == 1;
       
       fclose(fp);
+
+      if (!readOK)
+        return false;
       
       int pos = 0;
       

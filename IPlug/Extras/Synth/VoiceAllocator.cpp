@@ -154,15 +154,28 @@ VoiceAllocator::VoiceBitsArray VoiceAllocator::VoicesMatchingAddress(VoiceAddres
   return v;
 }
 
-void VoiceAllocator::SendControlToVoiceInputs(VoiceBitsArray v, int ctlIdx, float val, int glideSamples)
+void VoiceAllocator::SendControlToVoiceInputs(VoiceBitsArray v, int ctlIdx, float val, int glideSamples, int startOffset)
 {
   // send control change to all matched voices through glide generators
   for(int i=0; i<mVoicePtrs.size(); ++i)
   {
     if(v[i])
     {
-      mVoiceGlides[i]->at(ctlIdx).SetTarget(val, 0, glideSamples, mBlockSize);
+      mVoiceGlides[i]->at(ctlIdx).SetTarget(val, startOffset, glideSamples, mBlockSize);
     }
+  }
+}
+
+void VoiceAllocator::SendExpressionToVoiceInputs(VoiceBitsArray v, int ctlIdx, const VoiceInputEvent& event)
+{
+  if(event.mImmediate)
+  {
+    // the value a note starts with: a sample-accurate change, like the note's gate
+    SendControlToVoiceInputs(v, ctlIdx, event.mValue, 1, event.mSampleOffset);
+  }
+  else
+  {
+    SendControlToVoiceInputs(v, ctlIdx, event.mValue, mControlGlideSamples);
   }
 }
 
@@ -195,7 +208,8 @@ void VoiceAllocator::ProcessEvents(int blockSize, int64_t sampleTime)
   {
     VoiceInputEvent event;
     mInputQueue.Pop(event);
-    VoiceAllocator::VoiceBitsArray voices = VoicesMatchingAddress(event.mAddress);
+    // an immediate event is for the voices of the note on before it: another voice may be playing the same key on the same channel
+    VoiceAllocator::VoiceBitsArray voices = event.mImmediate ? mNoteOnVoices : VoicesMatchingAddress(event.mAddress);
 
     switch(event.mAction)
     {
@@ -218,17 +232,17 @@ void VoiceAllocator::ProcessEvents(int blockSize, int64_t sampleTime)
       }
       case kPitchBendAction:
       {
-        SendControlToVoiceInputs(voices, kVoiceControlPitchBend, event.mValue, mControlGlideSamples);
+        SendExpressionToVoiceInputs(voices, kVoiceControlPitchBend, event);
         break;
       }
       case kPressureAction:
       {
-        SendControlToVoiceInputs(voices, kVoiceControlPressure, event.mValue, mControlGlideSamples);
+        SendExpressionToVoiceInputs(voices, kVoiceControlPressure, event);
         break;
       }
       case kTimbreAction:
       {
-        SendControlToVoiceInputs(voices, kVoiceControlTimbre, event.mValue, mControlGlideSamples);
+        SendExpressionToVoiceInputs(voices, kVoiceControlTimbre, event);
         break;
       }
       case kSustainAction:
@@ -290,14 +304,14 @@ void VoiceAllocator::CalcGlideTimesInSamples()
   mControlGlideSamples = static_cast<int>(mControlGlideTime * mSampleRate);
 }
 
-int VoiceAllocator::FindFreeVoiceIndex(int startIndex) const
+int VoiceAllocator::FindFreeVoiceIndex(int startIndex, uint8_t zone) const
 {
   size_t voices = mVoicePtrs.size();
   for(int i=0; i<voices; ++i)
   {
     int j = (startIndex + i)%voices;
     SynthVoice* pv = mVoicePtrs[j];
-    if(!pv->GetBusy())
+    if(!pv->GetBusy() && (zone == kAllZones || pv->mZone == zone))
     {
       return j;
     }
@@ -305,15 +319,19 @@ int VoiceAllocator::FindFreeVoiceIndex(int startIndex) const
   return -1;
 }
 
-int VoiceAllocator::FindVoiceIndexToSteal(int64_t sampleTime) const
+int VoiceAllocator::FindVoiceIndexToSteal(int64_t sampleTime, uint8_t zone) const
 {
   size_t voices = mVoicePtrs.size();
   int64_t earliestTime = sampleTime;
-  int longestPlayingVoiceIdx = 0;
+  int longestPlayingVoiceIdx = -1;
   for(int i=0; i<voices; ++i)
   {
     SynthVoice* pv = mVoicePtrs[i];
-    if(pv->mLastTriggeredTime < earliestTime)
+    if(zone != kAllZones && pv->mZone != zone)
+    {
+      continue;
+    }
+    if(longestPlayingVoiceIdx < 0 || pv->mLastTriggeredTime < earliestTime)
     {
       earliestTime = pv->mLastTriggeredTime;
       longestPlayingVoiceIdx = i;
@@ -406,6 +424,8 @@ void VoiceAllocator::NoteOn(VoiceInputEvent e, int64_t sampleTime)
   float velocity = e.mValue;
   float pitch = mKeyToPitchFn(key + static_cast<int>(mPitchOffset));
 
+  mNoteOnVoices.reset();
+
   switch(mPolyMode)
   {
     case kPolyModeMono:
@@ -414,7 +434,8 @@ void VoiceAllocator::NoteOn(VoiceInputEvent e, int64_t sampleTime)
       bool retrig = false;
 
       // trigger all voices in zone
-      StartVoices(VoicesMatchingAddress({e.mAddress.mZone, kAllChannels, kAllKeys, 0}), channel, key, pitch, velocity, offset, sampleTime, retrig);
+      mNoteOnVoices = VoicesMatchingAddress({e.mAddress.mZone, kAllChannels, kAllKeys, 0});
+      StartVoices(mNoteOnVoices, channel, key, pitch, velocity, offset, sampleTime, retrig);
 
       // in mono modes only ever 1 sustained note
       mSustainedNotes.clear();
@@ -422,12 +443,13 @@ void VoiceAllocator::NoteOn(VoiceInputEvent e, int64_t sampleTime)
     }
     case kPolyModePoly:
     {
-      int i = FindFreeVoiceIndex(mVoiceRotateIndex);
+      int i = FindFreeVoiceIndex(mVoiceRotateIndex, e.mAddress.mZone);
       if(i < 0)
       {
-        i = FindVoiceIndexToSteal(sampleTime);
+        i = FindVoiceIndexToSteal(sampleTime, e.mAddress.mZone);
       }
-      if(mRotateVoices)
+      // i is -1 if the note's zone has no voices: nothing plays, and the rotation carries on from where it was
+      if(mRotateVoices && i >= 0)
       {
         mVoiceRotateIndex = i + 1;
       }
@@ -435,6 +457,7 @@ void VoiceAllocator::NoteOn(VoiceInputEvent e, int64_t sampleTime)
       {
         bool retrig = false;
         StartVoice(i, channel, key, pitch, velocity, offset, sampleTime, retrig);
+        mNoteOnVoices[i] = true;
       }
       break;
     }

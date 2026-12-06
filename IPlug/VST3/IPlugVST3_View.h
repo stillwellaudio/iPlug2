@@ -9,19 +9,26 @@
 */
 
 #pragma once
+#include <algorithm>
+#include <cstdio>
 #include "base/source/fstring.h"
 #include "pluginterfaces/gui/iplugviewcontentscalesupport.h"
 #include "pluginterfaces/base/keycodes.h"
 
 #include "IPlugStructs.h"
+
 #if defined OS_LINUX && !defined NO_IGRAPHICS
-#include "IPlugVST3_RunLoop.h"
+#include "IGraphicsLinux.h"
 #endif
 
 /** IPlug VST3 View  */
 template <class T>
 class IPlugVST3View : public Steinberg::CPluginView
                     , public Steinberg::IPlugViewContentScaleSupport
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+                    , public Steinberg::Linux::ITimerHandler
+                    , public Steinberg::Linux::IEventHandler
+#endif
 {
 public:
   IPlugVST3View(T& owner)
@@ -33,35 +40,16 @@ public:
   ~IPlugVST3View()
   {
 #if defined OS_LINUX && !defined NO_IGRAPHICS
-    if (mAttached) removed();
-    mHostTimer.Stop();
-    mIdleTimer.Stop();
+    StopLinuxRunLoop();
+    // setContentScaleFactor() can create the graphics before the view is attached
+    if (mLinuxAttached || mOwner.GetUI())
+      mOwner.CloseWindow();
 #endif
     mOwner.release();
   }
   
   IPlugVST3View(const IPlugVST3View&) = delete;
   IPlugVST3View& operator=(const IPlugVST3View&) = delete;
-  
-#if defined OS_LINUX && !defined NO_IGRAPHICS
-  Steinberg::tresult PLUGIN_API setFrame(Steinberg::IPlugFrame* frame) override
-  {
-    const auto result = CPluginView::setFrame(frame);
-    mRunLoop = Steinberg::FUnknownPtr<Steinberg::Linux::IRunLoop>(frame);
-    iplug::TraceVST3RunLoop(mRunLoop ? "frame-runloop" : "frame-no-runloop", this);
-    if (mAttached)
-    {
-      mReconfigure = true;
-      if (!mInHostCallback) ConfigureHostTimer();
-    }
-    return result;
-  }
-
-  bool CanShowHostContextMenu() const
-  {
-    return mAttached && mHostDriven && std::this_thread::get_id() == mUIThread;
-  }
-#endif
 
   Steinberg::tresult PLUGIN_API isPlatformTypeSupported(Steinberg::FIDString type) override
   {
@@ -70,7 +58,6 @@ public:
 #ifdef OS_WIN
       if (strcmp(type, Steinberg::kPlatformTypeHWND) == 0)
         return Steinberg::kResultTrue;
-      
 #elif defined OS_MAC
       if (strcmp(type, Steinberg::kPlatformTypeNSView) == 0)
         return Steinberg::kResultTrue;
@@ -87,9 +74,16 @@ public:
   {
     TRACE
     
-    if (pSize && mOwner.GetHostResizeEnabled())
+    if (pSize && (mOwner.GetHostResizeEnabled()
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+                 || mApplyingContentScale
+#endif
+                 ))
     {
       rect = *pSize;
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+      if (!mApplyingContentScale)
+#endif
       mOwner.OnParentWindowResize(rect.getWidth(), rect.getHeight());
       return Steinberg::kResultTrue;
     }
@@ -128,6 +122,16 @@ public:
     int w = pRect->getWidth();
     int h = pRect->getHeight();
     
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+    if (auto* pGraphics = static_cast<iplug::igraphics::IGraphicsLinux*>(mOwner.GetUI()))
+    {
+      pGraphics->ConstrainHostResize(w, h);
+      pRect->right = pRect->left + w;
+      pRect->bottom = pRect->top + h;
+      return Steinberg::kResultTrue;
+    }
+#endif
+
     if(!mOwner.ConstrainHostEditorResize(w, h))
     {
       pRect->right = pRect->left + w;
@@ -151,29 +155,27 @@ public:
         return Steinberg::kResultFalse;
       pView = mOwner.OpenWindow(pParent);
 #elif defined OS_LINUX
-      if (strcmp(type, Steinberg::kPlatformTypeX11EmbedWindowID) != 0)
-        return Steinberg::kResultFalse;
-#ifndef NO_IGRAPHICS
-      if (mAttached) return Steinberg::kResultFalse;
-      mUIThread = std::this_thread::get_id();
-      mOwner.SuspendBackgroundTimer();
-      mOwner.SetEditorHostDriven(true);
-#endif
-      pView = mOwner.OpenWindow(pParent);
-#ifndef NO_IGRAPHICS
-      mAttached = pView != nullptr;
-      if (mAttached)
+      if (strcmp(type, Steinberg::kPlatformTypeX11EmbedWindowID) == 0)
       {
-        mReconfigure = true;
-        if (!mInHostCallback) ConfigureHostTimer();
+#ifndef NO_IGRAPHICS
+        if (mLinuxAttached || !FindLinuxRunLoop())
+          return Steinberg::kResultFalse;
+        pView = mOwner.OpenWindow(pParent);
+        if (!pView || !StartLinuxRunLoop())
+        {
+          StopLinuxRunLoop();
+          mOwner.CloseWindow();
+          return Steinberg::kResultFalse;
+        }
+        mLinuxAttached = true;
+#else
+        pView = mOwner.OpenWindow(pParent);
+        if (!pView)
+          return Steinberg::kResultFalse;
+#endif
       }
       else
-      {
-        mOwner.CloseWindow();
-        mOwner.SetEditorHostDriven(false);
-        mOwner.CreateTimer();
-      }
-#endif
+        return Steinberg::kResultFalse;
 #else
       return Steinberg::kResultFalse;
 #endif
@@ -186,33 +188,38 @@ public:
   Steinberg::tresult PLUGIN_API removed() override
   {
 #if defined OS_LINUX && !defined NO_IGRAPHICS
-    const bool wasAttached = mAttached;
-    mAttached = false;
-    mHostDriven = false;
-    mHostTimer.Stop();
-    mIdleTimer.Stop();
+    StopLinuxRunLoop();
+    mLinuxAttached = false;
 #endif
     if (mOwner.HasUI())
       mOwner.CloseWindow();
-#if defined OS_LINUX && !defined NO_IGRAPHICS
-    if (wasAttached)
-    {
-      mReconfigure = true;
-      if (!mInHostCallback) ConfigureHostTimer();
-    }
-#endif
     return CPluginView::removed();
   }
 
   Steinberg::tresult PLUGIN_API setContentScaleFactor(ScaleFactor factor) override
   {
+#ifdef OS_WIN
     mOwner.SetScreenScale(factor);
+#elif defined OS_LINUX && !defined NO_IGRAPHICS
+    // Hosts can supply the scale before setFrame()/attached(). Preparing the
+    // model updates getSize() without calling a frame that does not exist yet.
+    mApplyingContentScale = true;
+    const bool applied = mOwner.HasUI() && mOwner.SetHostScreenScale(factor);
+    mApplyingContentScale = false;
+    return applied ? Steinberg::kResultOk : Steinberg::kResultFalse;
+#elif defined OS_LINUX
+    return Steinberg::kResultFalse;
+#endif
 
     return Steinberg::kResultOk;
   }
 
   Steinberg::tresult PLUGIN_API queryInterface(const Steinberg::TUID _iid, void** obj) override
   {
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+    QUERY_INTERFACE(_iid, obj, Steinberg::Linux::ITimerHandler::iid, Steinberg::Linux::ITimerHandler)
+    QUERY_INTERFACE(_iid, obj, Steinberg::Linux::IEventHandler::iid, Steinberg::Linux::IEventHandler)
+#endif
     QUERY_INTERFACE(_iid, obj, IPlugViewContentScaleSupport::iid, IPlugViewContentScaleSupport)
     *obj = 0;
     return CPluginView::queryInterface(_iid, obj);
@@ -270,6 +277,46 @@ public:
   }
   
   DELEGATE_REFCOUNT(Steinberg::CPluginView)
+
+#if defined OS_LINUX && !defined NO_IGRAPHICS
+  Steinberg::tresult PLUGIN_API setFrame(Steinberg::IPlugFrame* pFrame) override
+  {
+    StopLinuxRunLoop();
+    CPluginView::setFrame(pFrame);
+    if (mLinuxAttached && (!FindLinuxRunLoop() || !StartLinuxRunLoop()))
+    {
+      StopLinuxRunLoop();
+      mOwner.CloseWindow();
+      mLinuxAttached = false;
+      return Steinberg::kResultFalse;
+    }
+    return Steinberg::kResultTrue;
+  }
+
+  void PLUGIN_API onTimer() override
+  {
+    Steinberg::IPtr<IPlugVST3View> keepAlive(this);
+    if (mLinuxTimerActive)
+      if (auto* pGraphics = static_cast<iplug::igraphics::IGraphicsLinux*>(mOwner.GetUI()))
+      {
+        pGraphics->OnDisplayTimer();
+        CheckLinuxWindowClosed();
+      }
+  }
+
+  void PLUGIN_API onFDIsSet(Steinberg::Linux::FileDescriptor fd) override
+  {
+    if (fd == mLinuxFd && fd >= 0)
+    {
+      Steinberg::IPtr<IPlugVST3View> keepAlive(this);
+      if (auto* pGraphics = static_cast<iplug::igraphics::IGraphicsLinux*>(mOwner.GetUI()))
+      {
+        pGraphics->ProcessX11Events();
+        CheckLinuxWindowClosed();
+      }
+    }
+  }
+#endif
   
 #pragma mark -
   
@@ -407,56 +454,76 @@ public:
     TRACE
     
     Steinberg::ViewRect newSize = Steinberg::ViewRect(0, 0, w, h);
-    plugFrame->resizeView(this, &newSize);
+    if (plugFrame)
+      plugFrame->resizeView(this, &newSize);
   }
+
+  T& mOwner;
 
 #if defined OS_LINUX && !defined NO_IGRAPHICS
 private:
-  void ConfigureHostTimer()
+  bool mApplyingContentScale = false;
+  void CheckLinuxWindowClosed()
   {
-    mReconfigure = false;
-    mHostTimer.Stop();
-    mIdleTimer.Stop();
-    mHostDriven = false;
-    mOwner.SuspendBackgroundTimer();
-    mOwner.SetEditorHostDriven(true);
-    if (mAttached && mRunLoop)
+    auto* pGraphics = static_cast<iplug::igraphics::IGraphicsLinux*>(mOwner.GetUI());
+    if (pGraphics && (pGraphics->WindowCloseRequested() || !pGraphics->WindowIsOpen()))
     {
-      mHostDriven = mHostTimer.Start(mRunLoop, mOwner.GetEditorFrameInterval(), [this] { OnHostCallback(true); })
-                 && mIdleTimer.Start(mRunLoop, IDLE_TIMER_RATE, [this] { OnHostCallback(false); });
+      StopLinuxRunLoop();
+      mLinuxAttached = false;
+      mOwner.CloseWindow();
     }
-    if (!mHostDriven)
-    {
-      mHostTimer.Stop();
-      mIdleTimer.Stop();
-      // Preserve existing editor operation for hosts without a usable loop;
-      // the host context-menu path remains disabled in that fallback.
-      mOwner.SetEditorHostDriven(false);
-      mOwner.CreateTimer();
-      iplug::TraceVST3RunLoop("worker-fallback", this);
-    }
-  }
-  void OnHostCallback(bool draw)
-  {
-    Steinberg::IPtr<IPlugVST3View> keepAlive(this);
-    if (!mAttached || mInHostCallback) return;
-    mInHostCallback = true;
-    mOwner.OnEditorHostFrame([this, draw] {
-      if (!draw) mOwner.OnHostIdle();
-    }, draw);
-    mInHostCallback = false;
-    if (mReconfigure) ConfigureHostTimer();
   }
 
-  Steinberg::FUnknownPtr<Steinberg::Linux::IRunLoop> mRunLoop;
-  iplug::VST3RunLoopTimer mHostTimer;
-  iplug::VST3RunLoopTimer mIdleTimer;
-  std::thread::id mUIThread;
-  bool mAttached = false;
-  bool mHostDriven = false;
-  bool mInHostCallback = false;
-  bool mReconfigure = false;
-public:
+  bool FindLinuxRunLoop()
+  {
+    mLinuxRunLoop = Steinberg::FUnknownPtr<Steinberg::Linux::IRunLoop>(plugFrame);
+    if (!mLinuxRunLoop)
+      mLinuxRunLoop = Steinberg::FUnknownPtr<Steinberg::Linux::IRunLoop>(mOwner.getHostContext());
+    if (!mLinuxRunLoop)
+      fprintf(stderr, "The VST3 host must provide IRunLoop for the Linux editor\n");
+    return mLinuxRunLoop && mOwner.EnsureLinuxIdleTimer(mLinuxRunLoop);
+  }
+
+  bool StartLinuxRunLoop()
+  {
+    auto* pGraphics = static_cast<iplug::igraphics::IGraphicsLinux*>(mOwner.GetUI());
+    if (!pGraphics || !pGraphics->WindowIsOpen())
+      return false;
+    const auto interval = std::max<Steinberg::Linux::TimerInterval>(1, 1000 / pGraphics->FPS());
+    if (mLinuxRunLoop->registerTimer(this, interval) != Steinberg::kResultOk)
+    {
+      fprintf(stderr, "The VST3 host rejected the Linux editor timer\n");
+      return false;
+    }
+    mLinuxTimerActive = true;
+    const int fd = pGraphics->GetX11Fd();
+    if (fd >= 0 && mLinuxRunLoop->registerEventHandler(this, fd) == Steinberg::kResultOk)
+      mLinuxFd = fd;
+    else if (fd >= 0)
+      fprintf(stderr, "The VST3 host rejected the X11 descriptor; polling on GUI ticks\n");
+    return true;
+  }
+
+  void StopLinuxRunLoop()
+  {
+    if (mLinuxTimerActive)
+    {
+      mLinuxTimerActive = false;
+      if (mLinuxRunLoop->unregisterTimer(this) != Steinberg::kResultOk)
+        fprintf(stderr, "Could not unregister the VST3 editor timer\n");
+    }
+    if (mLinuxFd >= 0)
+    {
+      mLinuxFd = -1;
+      if (mLinuxRunLoop->unregisterEventHandler(this) != Steinberg::kResultOk)
+        fprintf(stderr, "Could not unregister the VST3 X11 descriptor\n");
+    }
+    mLinuxRunLoop = nullptr;
+  }
+
+  Steinberg::IPtr<Steinberg::Linux::IRunLoop> mLinuxRunLoop;
+  bool mLinuxAttached = false;
+  bool mLinuxTimerActive = false;
+  int mLinuxFd = -1;
 #endif
-  T& mOwner;
 };

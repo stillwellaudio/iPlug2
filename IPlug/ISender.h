@@ -87,6 +87,7 @@ public:
       assert(d.ctrlTag != kNoTag && "You must supply a control tag");
       PrepareDataForUI(d);
       dlg.SendControlMsgFromDelegate(d.ctrlTag, kUpdateMessage, sizeof(ISenderData<MAXNC, T>), (void*) &d);
+      mLastData = d;
     }
   }
   
@@ -108,8 +109,12 @@ public:
     }
   }
 
+  /** Gets the last data item sent to the UI  */
+  ISenderData<MAXNC, T> GetLastData() { return mLastData; }
+  
 protected:
   IPlugQueue<ISenderData<MAXNC, T>> mQueue {QUEUE_SIZE};
+  ISenderData<MAXNC, T> mLastData;
 };
 
 /** IPeakSender is a utility class which can be used to defer peak data from sample buffers for sending to the GUI
@@ -122,6 +127,7 @@ public:
   IPeakSender(double minThresholdDb = -90., float windowSizeMs = 5.0f)
   : ISender<MAXNC, QUEUE_SIZE, float>()
   , mThreshold(static_cast<float>(DBToAmp(minThresholdDb)))
+  , mWindowSizeMs(windowSizeMs)
   {
     Reset(DEFAULT_SAMPLE_RATE);
   }
@@ -265,6 +271,7 @@ public:
   {
     mWindowSizeMs = static_cast<float>(timeMs);
     mWindowSize = static_cast<int>(timeMs * 0.001 * sampleRate);
+    mCount = 0;
 
     for (auto i=0; i<MAXNC; i++)
     {
@@ -290,11 +297,9 @@ public:
   {
     for (auto s = 0; s < nFrames; s++)
     {
-      int windowPos = s % mWindowSize;
-      
       for (auto c = chanOffset; c < (chanOffset + nChans); c++)
       {
-        mBuffers[c][windowPos] = static_cast<float>(inputs[c][s]);
+        mBuffers[c][mCount] = static_cast<float>(inputs[c][s]);
       }
       
       if (mCount == 0)
@@ -302,6 +307,7 @@ public:
         ISenderData<MAXNC, std::pair<float, float>> d {ctrlTag, nChans, chanOffset};
         
         auto avgSum = 0.0f;
+        bool peakHeld = false;
         
         for (auto c = chanOffset; c < (chanOffset + nChans); c++)
         {
@@ -365,6 +371,7 @@ public:
           }
           
           std::get<0>(d.vals[c]) = mHeldPeaks[c];
+          peakHeld |= mHeldPeaks[c] > 0.0f;
           
           // set avg value
           auto smoothedAvg = mEnvFollowers[c].Process(avgVal, mAttackTimeSamples, mDecayTimeSamples);
@@ -380,23 +387,22 @@ public:
         else
         {
           // This makes sure that the data is still pushed if
-          // peakholds are still active
-          bool counterActive = false;
-          
+          // peakholds are still active: the held peaks are sent, with
+          // the average cleared, and once the holds have run out one
+          // more push clears the peaks
           for (auto c = chanOffset; c < (chanOffset + nChans); c++)
           {
-            counterActive &= mPeakHoldCounters[c] > 0;
-            std::get<0>(d.vals[c]) = 0.0f;
             std::get<1>(d.vals[c]) = 0.0f;
           }
           
-          if (counterActive)
+          if (peakHeld || mPeakWasHeld)
           {
             ISender<MAXNC, QUEUE_SIZE, std::pair<float, float>>::PushData(d);
           }
         }
         
         mPreviousSum = avgSum;
+        mPeakWasHeld = peakHeld;
       }
       
       mCount++;
@@ -407,6 +413,7 @@ private:
   float mThreshold = 0.01f;
   bool mRMSMode = false;
   float mPreviousSum = 1.0f;
+  bool mPeakWasHeld = false;
   int mWindowSize = 32;
   int mPeakHoldTime = 1 << 16;
   int mCount = 0;
@@ -525,8 +532,8 @@ public:
     MagPhase,
   };
   
-  ISpectrumSender(int fftSize = 1024, int overlap = 2, EWindowType window = EWindowType::Hann, EOutputType outputType = EOutputType::MagPhase, double minThresholdDb = -100.0)
-  : TBufferSender(minThresholdDb, fftSize)
+  ISpectrumSender(int fftSize = 1024, int overlap = 1, EWindowType window = EWindowType::Hann, EOutputType outputType = EOutputType::MagPhase, double minThresholdDb = -100.0)
+  : TBufferSender(minThresholdDb, fftSize / overlap)
   , mWindowType(window)
   , mOutputType(outputType)
   {
@@ -536,17 +543,16 @@ public:
 
   void SetFFTSize(int fftSize)
   {
-    TBufferSender::SetBufferSize(fftSize);
-    SetFFTSize();
-    CalculateWindow();
-    CalculateScalingFactors();
+    SetFFTSizeAndOverlap(fftSize, mOverlap);
   }
-  
+
   void SetFFTSizeAndOverlap(int fftSize, int overlap)
   {
+    mFFTSize = fftSize;
     mOverlap = overlap;
-    TBufferSender::SetBufferSize(fftSize);
-    SetFFTSize();
+    int hopSize = fftSize / overlap;
+    TBufferSender::SetBufferSize(hopSize);
+    InitSTFTFrames();
     CalculateWindow();
     CalculateScalingFactors();
   }
@@ -555,6 +561,7 @@ public:
   {
     mWindowType = windowType;
     CalculateWindow();
+    CalculateScalingFactors();
   }
   
   void SetOutputType(EOutputType outputType)
@@ -564,31 +571,31 @@ public:
   
   void PrepareDataForUI(ISenderData<MAXNC, TDataPacket>& d) override
   {
-    auto fftSize = TBufferSender::GetBufferSize();
+    int hopSize = TBufferSender::GetBufferSize();
 
-    for (auto s = 0; s < fftSize; s++)
+    for (auto s = 0; s < hopSize; s++)
     {
       for (auto stftFrameIdx = 0; stftFrameIdx < mOverlap; stftFrameIdx++)
       {
         auto& stftFrame = mSTFTFrames[stftFrameIdx];
-        
+
         for (auto ch = 0; ch < MAXNC; ch++)
         {
           auto windowedValue = (float) d.vals[ch][s] * mWindow[stftFrame.pos];
           stftFrame.bins[ch][stftFrame.pos].re = windowedValue;
           stftFrame.bins[ch][stftFrame.pos].im = 0.0f;
         }
-        
+
         stftFrame.pos++;
 
-        if (stftFrame.pos >= fftSize)
+        if (stftFrame.pos >= mFFTSize)
         {
           stftFrame.pos = 0;
-          
+
           for (auto ch = 0; ch < MAXNC; ch++)
           {
             Permute(ch, stftFrameIdx);
-            memcpy(d.vals[ch].data(), mSTFTOutput[ch].data(), fftSize * sizeof(float));
+            memcpy(d.vals[ch].data(), mSTFTOutput[ch].data(), mFFTSize * sizeof(float));
           }
         }
       }
@@ -597,32 +604,45 @@ public:
 
   int GetFFTSize() const
   {
-    return TBufferSender::GetBufferSize();
+    return mFFTSize;
   }
 
   int GetOverlap() const
   {
     return mOverlap;
   }
-    
+
+  int GetHopSize() const
+  {
+    return TBufferSender::GetBufferSize();
+  }
+
+  EWindowType GetWindowType() const
+  {
+    return mWindowType;
+  }
+
 private:
-  void SetFFTSize()
+  void InitSTFTFrames()
   {
     if (mSTFTFrames.size() != mOverlap)
     {
       mSTFTFrames.resize(mOverlap);
     }
-    
-    for (auto&& frame : mSTFTFrames)
+
+    int hopSize = mFFTSize / mOverlap;
+
+    for (int i = 0; i < mOverlap; i++)
     {
+      auto& frame = mSTFTFrames[i];
       for (auto ch = 0; ch < MAXNC; ch++)
       {
         std::fill(frame.bins[ch].begin(), frame.bins[ch].end(), WDL_FFT_COMPLEX{0.0f, 0.0f});
       }
-      
-      frame.pos = 0;
+      // Stagger frame positions so FFTs are computed at different times
+      frame.pos = i * hopSize;
     }
-    
+
     for (auto ch = 0; ch < MAXNC; ch++)
     {
       std::fill(mSTFTOutput[ch].begin(), mSTFTOutput[ch].end(), 0.0f);
@@ -631,27 +651,25 @@ private:
   
   void CalculateWindow()
   {
-    const auto fftSize = TBufferSender::GetBufferSize();
+    const float M = static_cast<float>(mFFTSize - 1);
 
-    const float M = static_cast<float>(fftSize - 1);
-    
     switch (mWindowType)
     {
       case EWindowType::Hann:
-        for (auto i = 0; i < fftSize; i++) { mWindow[i] = 0.5f * (1.0f - std::cos(PI * 2.0f * i / M)); }
+        for (auto i = 0; i < mFFTSize; i++) { mWindow[i] = 0.5f * (1.0f - std::cos(PI * 2.0f * i / M)); }
         break;
       case EWindowType::BlackmanHarris:
-        for (auto i = 0; i < fftSize; i++) {
+        for (auto i = 0; i < mFFTSize; i++) {
           mWindow[i] = 0.35875 - (0.48829f * std::cos(2.0f * PI * i / M)) +
                                  (0.14128f * std::cos(4.0f * PI * i / M)) -
                                  (0.01168f * std::cos(6.0f * PI * i / M));
         }
         break;
       case EWindowType::Hamming:
-        for (auto i = 0; i < fftSize; i++) { mWindow[i] = 0.54f - 0.46f * std::cos(2.0f * PI * i / M); }
+        for (auto i = 0; i < mFFTSize; i++) { mWindow[i] = 0.54f - 0.46f * std::cos(2.0f * PI * i / M); }
         break;
       case EWindowType::Flattop:
-        for (auto i = 0; i < fftSize; i++) {
+        for (auto i = 0; i < mFFTSize; i++) {
           mWindow[i] = 0.21557895f - 0.41663158f * std::cos(2.0f * PI * i / M) +
                                     0.277263158f * std::cos(4.0f * PI * i / M) -
                                     0.083578947f * std::cos(6.0f * PI * i / M) +
@@ -665,44 +683,39 @@ private:
         break;
     }
   }
-  
+
   void CalculateScalingFactors()
   {
-    const auto fftSize = TBufferSender::GetBufferSize();
-    const float M = static_cast<float>(fftSize - 1);
-
     auto scaling = 0.0f;
-    
-    for (auto i = 0; i < fftSize; i++)
+
+    for (auto i = 0; i < mFFTSize; i++)
     {
-      auto v = 0.5f * (1.0f - std::cos(2.0f * PI * i / M));
-      scaling += v;
+      scaling += mWindow[i];
     }
-    
+
     mScalingFactor = scaling * scaling;
   }
-  
+
   void Permute(int ch, int frameIdx)
   {
-    const auto fftSize = TBufferSender::GetBufferSize();
-    WDL_fft(mSTFTFrames[frameIdx].bins[ch].data(), fftSize, false);
+    WDL_fft(mSTFTFrames[frameIdx].bins[ch].data(), mFFTSize, false);
 
     if (mOutputType == EOutputType::Complex)
     {
-      auto nBins = fftSize/2;
+      auto nBins = mFFTSize / 2;
       for (auto i = 0; i < nBins; ++i)
       {
-        int sortIdx = WDL_fft_permute(fftSize, i);
+        int sortIdx = WDL_fft_permute(mFFTSize, i);
         mSTFTOutput[ch][i] = mSTFTFrames[frameIdx].bins[ch][sortIdx].re;
         mSTFTOutput[ch][i + nBins] = mSTFTFrames[frameIdx].bins[ch][sortIdx].im;
       }
     }
     else // magPhase
     {
-      auto nBins = fftSize/2;
+      auto nBins = mFFTSize / 2;
       for (auto i = 0; i < nBins; ++i)
       {
-        int sortIdx = WDL_fft_permute(fftSize, i);
+        int sortIdx = WDL_fft_permute(mFFTSize, i);
         auto re = mSTFTFrames[frameIdx].bins[ch][sortIdx].re;
         auto im = mSTFTFrames[frameIdx].bins[ch][sortIdx].im;
         mSTFTOutput[ch][i] = std::sqrt(2.0f * (re * re + im * im) / mScalingFactor);
@@ -716,8 +729,9 @@ private:
     int pos;
     std::array<std::array<WDL_FFT_COMPLEX, MAX_FFT_SIZE>, MAXNC> bins;
   };
-  
-  int mOverlap = 2;
+
+  int mFFTSize = 1024;
+  int mOverlap = 1;
   EWindowType mWindowType;
   EOutputType mOutputType;
   std::array<float, MAX_FFT_SIZE> mWindow;

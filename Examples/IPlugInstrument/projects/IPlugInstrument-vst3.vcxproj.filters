@@ -2,6 +2,7 @@
 <Project ToolsVersion="4.0" xmlns="http://schemas.microsoft.com/developer/msbuild/2003">
   <ItemGroup>
     <ClCompile Include="..\IPlugInstrument.cpp" />
+    <ClCompile Include="..\..\..\WDL\win32_utf8.c" />
     <ClCompile Include="..\..\..\IGraphics\IGraphics.cpp">
       <Filter>IGraphics</Filter>
     </ClCompile>
@@ -376,6 +377,7 @@
       <Filter>IPlug</Filter>
     </ClInclude>
     <ClInclude Include="..\IPlugInstrument_DSP.h" />
+    <ClInclude Include="..\IPlugInstrument_MPEDisplay.h" />
   </ItemGroup>
   <ItemGroup>
     <Filter Include="resources">

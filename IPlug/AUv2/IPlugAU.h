@@ -140,11 +140,13 @@ private:
     void* mProcArgs;
   };
   
-  int NHostChannelsConnected(WDL_PtrList<BusChannels>* pBuses, int excludeIdx = -1);
   void ClearConnections();
   BusChannels* GetBus(AudioUnitScope scope, AudioUnitElement busIdx);
   bool CheckLegalIO(AudioUnitScope scope, int busIdx, int nChannels);
   bool CheckLegalIO();
+  int MainBusHostChannels(WDL_PtrList<BusChannels>* pBuses);
+  bool MainBusesLegal(int nMainIn, int nMainOut) const;
+  bool AuxBusLegal(ERoute direction, int busIdx, int nChannels) const;
   void AssessInputConnections();
 
   UInt32 GetTagForNumChannels(int numChannels);
@@ -214,6 +216,14 @@ protected:
   static bool GetNumberFromDict(CFDictionaryRef pDict, const char* key, void* pNumber, CFNumberType type);
   static bool GetStrFromDict(CFDictionaryRef pDict, const char* key, char* value, size_t valueSize);
   static bool GetDataFromDict(CFDictionaryRef pDict, const char* key, IByteChunk* pChunk);
+
+#pragma mark - Specialist Use
+public:
+  /** Get the AudioTimeStamp from the last render callback.
+   * @return The most recent render timestamp
+   * @note For specialist use when hosting AUs within AUs.
+   *       Thread safety: returns snapshot, may be stale if called off audio thread. */
+  const AudioTimeStamp& GetLastAudioTimeStamp() const { return mLastRenderTimeStamp; }
 
 private:
 

@@ -24,13 +24,61 @@
   #if defined OS_WEB
 
   #include <emscripten.h>
+  #include <emscripten/bind.h>
+  #include <vector>
+  #include <algorithm>
 
-  iplug::igraphics::IGraphicsWeb* gGraphics = nullptr;
+  // Instance registry for multi-instance support (Shadow DOM / web components)
+  std::vector<iplug::igraphics::IGraphicsWeb*> gGraphicsInstances;
+
+  void RegisterGraphicsInstance(iplug::igraphics::IGraphicsWeb* pGraphics)
+  {
+    gGraphicsInstances.push_back(pGraphics);
+  }
+
+  void UnregisterGraphicsInstance(iplug::igraphics::IGraphicsWeb* pGraphics)
+  {
+    gGraphicsInstances.erase(
+      std::remove(gGraphicsInstances.begin(), gGraphicsInstances.end(), pGraphics),
+      gGraphicsInstances.end()
+    );
+  }
 
   void StartMainLoopTimer()
   {
-    iplug::igraphics::IGraphicsWeb* pGraphics = gGraphics;
-    emscripten_set_main_loop(pGraphics->OnMainLoopTimer, 0 /*pGraphics->FPS()*/, 1);
+    emscripten_set_main_loop(iplug::igraphics::IGraphicsWeb::OnMainLoopTimer, 0, 1);
+  }
+
+  // Scale fixed-size UIs down so they fit in a width x height (CSS px) area,
+  // e.g. on a phone. Never scales above 1. Returns false if no IGraphics
+  // instance exists yet, so the caller can retry.
+  static bool ScaleUIToFit(int width, int height)
+  {
+    using namespace iplug::igraphics;
+
+    if (gGraphicsInstances.empty() || width <= 0 || height <= 0)
+      return false;
+
+    for (IGraphicsWeb* pGraphics : gGraphicsInstances)
+    {
+      const float scaleX = static_cast<float>(width) / static_cast<float>(pGraphics->Width());
+      const float scaleY = static_cast<float>(height) / static_cast<float>(pGraphics->Height());
+      const float scale = std::min(1.0f, std::min(scaleX, scaleY));
+
+      // The default minimum draw scale (0.5) is too large for a phone screen,
+      // so allow going below it only as far as this fit needs.
+      pGraphics->SetScaleConstraints(std::min(scale, static_cast<float>(DEFAULT_MIN_DRAW_SCALE)),
+                                     static_cast<float>(DEFAULT_MAX_DRAW_SCALE));
+
+      // Resize() returns early if neither the size nor the scale changed
+      pGraphics->Resize(pGraphics->Width(), pGraphics->Height(), scale, false);
+    }
+
+    return true;
+  }
+
+  EMSCRIPTEN_BINDINGS(IGraphicsWebScaleToFit) {
+    emscripten::function("ScaleUIToFit", &ScaleUIToFit);
   }
 
   #elif defined OS_WIN
@@ -67,10 +115,16 @@
     return pGraphics;
   }
   #elif defined OS_WEB
+  IGraphics* MakeGraphics(IGEditorDelegate& dlg, int w, int h, int fps = 0, float scale = 1., emscripten::val canvas = emscripten::val::undefined())
+  {
+    IGraphicsWeb* pGraphics = new IGraphicsWeb(dlg, w, h, fps, scale, canvas);
+    RegisterGraphicsInstance(pGraphics);
+    return pGraphics;
+  }
+  #elif defined OS_LINUX
   IGraphics* MakeGraphics(IGEditorDelegate& dlg, int w, int h, int fps = 0, float scale = 1.)
   {
-    gGraphics = new IGraphicsWeb(dlg, w, h, fps, scale);
-    return gGraphics;
+    return new IGraphicsLinux(dlg, w, h, fps, scale);
   }
   #elif defined OS_LINUX
   IGraphics* MakeGraphics(IGEditorDelegate& dlg, int w, int h, int fps = 0, float scale = 1.)

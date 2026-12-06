@@ -37,6 +37,10 @@ using VST3_API_BASE = iplug::IPlugVST3Controller;
 #include "ITextEntryControl.h"
 #include "IBubbleControl.h"
 
+#ifdef IGRAPHICS_ACCESSKIT
+#include "IGraphicsAccessibility.h"
+#endif
+
 using namespace iplug;
 using namespace igraphics;
 
@@ -80,7 +84,13 @@ void IGraphics::SetScreenScale(float scale)
   
   assert(windowWidth > 0 && windowHeight > 0 && "Window dimensions invalid");
 
-  bool parentResized = GetDelegate()->EditorResizeFromUI(windowWidth, windowHeight, true);
+  bool parentResized = false;
+#ifdef OS_LINUX
+  if (!WindowIsOpen())
+    GetDelegate()->SetEditorSize(windowWidth, windowHeight);
+  else
+#endif
+    parentResized = GetDelegate()->EditorResizeFromUI(windowWidth, windowHeight, true);
   PlatformResize(parentResized);
   ForAllControls(&IControl::OnRescale);
   SetAllControlsDirty();
@@ -95,7 +105,6 @@ void IGraphics::Resize(int w, int h, float scale, bool needsPlatformResize)
   
   if (w == Width() && h == Height() && scale == GetDrawScale()) return;
   
-  //DBGMSG("resize %i, resize %i, scale %f\n", w, h, scale);
   if (!mResizingInProcess)
     ReleaseMouseCapture();
 
@@ -110,7 +119,13 @@ void IGraphics::Resize(int w, int h, float scale, bool needsPlatformResize)
   int windowWidth = WindowWidth() * GetPlatformWindowScale();
   int windowHeight = WindowHeight() * GetPlatformWindowScale();
 
-  bool parentResized = GetDelegate()->EditorResizeFromUI(windowWidth, windowHeight, needsPlatformResize);
+  bool parentResized = false;
+#ifdef OS_LINUX
+  if (!WindowIsOpen())
+    GetDelegate()->SetEditorSize(windowWidth, windowHeight);
+  else
+#endif
+    parentResized = GetDelegate()->EditorResizeFromUI(windowWidth, windowHeight, needsPlatformResize);
   PlatformResize(parentResized);
   ForAllControls(&IControl::OnResize);
   if (!mResizingInProcess && scale != prevScale)
@@ -123,6 +138,7 @@ void IGraphics::Resize(int w, int h, float scale, bool needsPlatformResize)
 
   // Control bounds are final only after OnResize() and LayoutUI(); PlatformResize() ran before them.
   UpdateTooltips();
+  PostResize();
 }
 
 void IGraphics::SetLayoutOnResize(bool layoutOnResize)
@@ -138,9 +154,10 @@ void IGraphics::SetScaleConstraints(float lo, float hi)
 
 void IGraphics::RemoveControlWithTag(int ctrlTag)
 {
-  mControls.DeletePtr(GetControlWithTag(ctrlTag), true);
-  mCtrlTags.erase(ctrlTag);
-  SetAllControlsDirty();
+  IControl* pControl = GetControlWithTag(ctrlTag);
+
+  if (pControl)
+    RemoveControl(pControl);
 }
 
 void IGraphics::RemoveControls(int fromIdx)
@@ -161,6 +178,12 @@ void IGraphics::RemoveControls(int fromIdx)
 
     if(pControl == mInPopupMenu)
       mInPopupMenu = nullptr;
+
+    if(pControl == mKeyboardFocus)
+      mKeyboardFocus = nullptr;
+
+    if(pControl == mModalControl)
+      mModalControl = nullptr;
     
     if(pControl->GetTag() > kNoTag)
       mCtrlTags.erase(pControl->GetTag());
@@ -189,6 +212,12 @@ void IGraphics::RemoveControl(IControl* pControl)
 
   if(pControl == mInPopupMenu)
     mInPopupMenu = nullptr;
+
+  if(pControl == mKeyboardFocus)
+    mKeyboardFocus = nullptr;
+
+  if(pControl == mModalControl)
+    mModalControl = nullptr;
   
   if(pControl->GetTag() > kNoTag)
     mCtrlTags.erase(pControl->GetTag());
@@ -202,13 +231,15 @@ void IGraphics::RemoveAllControls()
 {
   ReleaseMouseCapture();
   ClearMouseOver();
+  mKeyboardFocus = nullptr;
+  mModalControl = nullptr;
 
   mPopupControl = nullptr;
   mTextEntryControl = nullptr;
   mCornerResizer = nullptr;
   mPerfDisplay = nullptr;
     
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(IPLUG_LIVE_EDIT)
   mLiveEdit = nullptr;
 #endif
   
@@ -343,7 +374,17 @@ void IGraphics::AttachCornerResizer(EUIResizerMode sizeMode, bool layoutOnResize
 
 void IGraphics::AttachCornerResizer(ICornerResizerControl* pControl, EUIResizerMode sizeMode, bool layoutOnResize)
 {
-#ifndef AUv3_API
+#if defined(AUv3_API)
+  DBGMSG("AttachCornerResizer() is disabled for AUv3");
+#elif defined(OS_LINUX)
+  // On Linux, the host (or window manager for standalone) provides
+  // its own resize handle. The corner resizer conflicts because both
+  // catch mouse events in the same region, causing feedback loops.
+  // Still set the resize mode so Scale/Size mode works correctly.
+  mGUISizeMode = sizeMode;
+  mLayoutOnResize = layoutOnResize;
+  delete pControl;
+#else
   assert(!mCornerResizer); // only want one corner resizer
 
   std::unique_ptr<ICornerResizerControl> control(pControl);
@@ -355,8 +396,6 @@ void IGraphics::AttachCornerResizer(ICornerResizerControl* pControl, EUIResizerM
     mLayoutOnResize = layoutOnResize;
     mCornerResizer->SetDelegate(*GetDelegate());
   }
-#else
-DBGMSG("AttachCornerResizer() is disabled for AUv3");
 #endif
 }
 
@@ -383,6 +422,15 @@ void IGraphics::AttachPopupMenuControl(const IText& text, const IRECT& bounds)
 
 void IGraphics::RemovePopupMenuControl()
 {
+  if (mMouseOver == mPopupControl.get())
+    ClearMouseOver();
+
+  if (mKeyboardFocus == mPopupControl.get())
+    mKeyboardFocus = nullptr;
+
+  for (auto itr = mCapturedMap.begin(); itr != mCapturedMap.end();)
+    itr = itr->second == mPopupControl.get() ? mCapturedMap.erase(itr) : std::next(itr);
+
   mPopupControl = nullptr;
 }
 
@@ -568,7 +616,7 @@ void IGraphics::ForAllControlsFunc(IControlFunction func)
   if (mPerfDisplay)
     func(mPerfDisplay.get());
   
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(IPLUG_LIVE_EDIT)
   if (mLiveEdit)
     func(mLiveEdit.get());
 #endif
@@ -854,6 +902,11 @@ bool IGraphics::IsDirty(IRECTList& rects)
   if (mDisplayTickFunc)
     mDisplayTickFunc();
 
+#ifdef IGRAPHICS_ACCESSKIT
+  if (mAccessibility)
+    mAccessibility->ProcessActions();
+#endif
+
   ForAllControlsFunc([](IControl* pControl) { pControl->Animate(); } );
 
   bool dirty = false;
@@ -886,6 +939,11 @@ bool IGraphics::IsDirty(IRECTList& rects)
     OnGUIIdle();
     mIdleTicks = 0;
   }
+#endif
+
+#ifdef IGRAPHICS_ACCESSKIT
+  if (mAccessibility)
+    mAccessibility->OnFrame(dirty);
 #endif
 
   return dirty;
@@ -949,6 +1007,9 @@ void IGraphics::DrawControl(IControl* pControl, const IRECT& bounds, float scale
 void IGraphics::Draw(const IRECT& bounds, float scale)
 {
   ForAllControlsFunc([this, bounds, scale](IControl* pControl) { DrawControl(pControl, bounds, scale); });
+
+  if (mFocusRingVisible && mKeyboardFocus)
+    DrawFocusRing(bounds);
 
 #ifndef NDEBUG
   if (mShowAreaDrawn)
@@ -1017,6 +1078,26 @@ void IGraphics::OnMouseDown(const std::vector<IMouseInfo>& points)
     
     if (pCapturedControl)
     {
+      if (mKeyboardNavEnabled && singlePoint && ControlIsInModalScope(pCapturedControl))
+      {
+        // Clicking a control (or a child of a control) that can take the keyboard focus gives it the focus, without showing the focus ring
+        IAccessibleNodeList nodes;
+
+        for (IControl* pControl = pCapturedControl; pControl; pControl = pControl->GetParent())
+        {
+          nodes.clear();
+          pControl->GetAccessibleNodes(nodes);
+
+          auto itr = std::find_if(nodes.begin(), nodes.end(), [](const IAccessibleNode& node) { return node.focusable; });
+
+          if (itr != nodes.end())
+          {
+            SetKeyboardFocus(pControl, static_cast<int>(itr - nodes.begin()), false);
+            break;
+          }
+        }
+      }
+
       int nVals = pCapturedControl->NVals();
 #if defined AAX_API || !defined IGRAPHICS_NO_CONTEXT_MENU
       int valIdx = pCapturedControl->GetValIdxForPos(x, y);
@@ -1277,16 +1358,268 @@ bool IGraphics::OnKeyDown(float x, float y, const IKeyPress& key)
         x, y, key.utf8);
 
   bool handled = false;
+
+  if (mKeyboardNavEnabled && !mInTextEntry && !mInPopupMenu)
+    handled = OnKeyboardNavigation(key);
   
-  IControl* pControl = GetMouseControl(x, y, false);
+  if (!handled)
+  {
+    IControl* pControl = GetMouseControl(x, y, false);
   
-  if (pControl && pControl != GetControl(0))
-    handled = pControl->OnKeyDown(x, y, key);
+    if (pControl && pControl != GetControl(0) && ControlIsInModalScope(pControl))
+      handled = pControl->OnKeyDown(x, y, key);
+  }
 
   if(!handled)
     handled = mKeyHandlerFunc ? mKeyHandlerFunc(key, false) : false;
   
   return handled;
+}
+
+void IGraphics::EnableKeyboardNavigation(bool enable)
+{
+  mKeyboardNavEnabled = enable;
+
+  if (!enable)
+    SetKeyboardFocus(nullptr);
+}
+
+IControl* IGraphics::GetKeyboardFocus(int* pNodeIdx)
+{
+  // N.B. the pop-up menu control is not in the control stack, but it takes the focus while it is open
+  if (mKeyboardFocus && mKeyboardFocus != mPopupControl.get() && mControls.Find(mKeyboardFocus) < 0)
+    mKeyboardFocus = nullptr;
+
+  if (pNodeIdx)
+    *pNodeIdx = mKeyboardFocus ? mKeyboardFocusNodeIdx : 0;
+
+  return mKeyboardFocus;
+}
+
+void IGraphics::SetKeyboardFocus(IControl* pControl, int nodeIdx, bool showFocusRing)
+{
+  IControl* pPrevFocus = GetKeyboardFocus();
+
+  if (pPrevFocus == pControl && mKeyboardFocusNodeIdx == nodeIdx && mFocusRingVisible == showFocusRing)
+    return;
+
+  // Setting the controls dirty makes sure that the focus ring gets redrawn, and that the accessibility tree is updated
+  if (pPrevFocus)
+    pPrevFocus->SetDirty(false);
+
+  mKeyboardFocus = pControl;
+  mKeyboardFocusNodeIdx = pControl ? nodeIdx : 0;
+  mFocusRingVisible = pControl && showFocusRing;
+
+  if (pControl)
+    pControl->SetDirty(false);
+}
+
+void IGraphics::SetModalControl(IControl* pControl)
+{
+  if (pControl == GetModalControl())
+    return;
+
+  mModalControl = pControl;
+
+  // The focus can't stay on a control that can no longer be reached
+  if (!ControlIsInModalScope(GetKeyboardFocus()))
+    SetKeyboardFocus(nullptr);
+
+  // Makes sure that the accessibility tree is updated
+  SetAllControlsDirty();
+}
+
+IControl* IGraphics::GetModalControl()
+{
+  // A pop-up menu that is drawn by IGraphics is modal for as long as it is open
+  if (mPopupControl && mPopupControl->IsOpen())
+    return mPopupControl.get();
+
+  if (mModalControl && mControls.Find(mModalControl) < 0)
+    mModalControl = nullptr;
+
+  return mModalControl;
+}
+
+bool IGraphics::ControlIsInModalScope(IControl* pControl)
+{
+  IControl* pModal = GetModalControl();
+
+  if (!pModal)
+    return true;
+
+  for (; pControl; pControl = pControl->GetParent())
+  {
+    if (pControl == pModal)
+      return true;
+  }
+
+  return false;
+}
+
+bool IGraphics::MoveKeyboardFocus(bool forwards)
+{
+  struct FocusTarget { IControl* pControl; int nodeIdx; };
+
+  std::vector<FocusTarget> targets;
+  IAccessibleNodeList nodes;
+  int focusNodeIdx = 0;
+  IControl* pFocus = GetKeyboardFocus(&focusNodeIdx);
+  int current = -1;
+
+  for (int c = 0; c < NControls(); c++)
+  {
+    IControl* pControl = GetControl(c);
+
+    if (pControl->IsHidden() || pControl->IsDisabled() || !ControlIsInModalScope(pControl))
+      continue;
+
+    nodes.clear();
+    pControl->GetAccessibleNodes(nodes);
+
+    for (int n = 0; n < static_cast<int>(nodes.size()); n++)
+    {
+      if (nodes[n].focusable && !nodes[n].disabled)
+      {
+        if (pControl == pFocus && n == focusNodeIdx)
+          current = static_cast<int>(targets.size());
+
+        targets.push_back({pControl, n});
+      }
+    }
+  }
+
+  if (targets.empty())
+    return false;
+
+  const int nTargets = static_cast<int>(targets.size());
+  int next;
+
+  if (current < 0)
+    next = forwards ? 0 : nTargets - 1;
+  else
+    next = (current + (forwards ? 1 : nTargets - 1)) % nTargets;
+
+  SetKeyboardFocus(targets[next].pControl, targets[next].nodeIdx);
+
+  return true;
+}
+
+bool IGraphics::OnKeyboardNavigation(const IKeyPress& key)
+{
+  if (key.C || key.A)
+    return false;
+
+  if (key.VK == kVK_TAB)
+    return MoveKeyboardFocus(!key.S);
+
+  int nodeIdx = 0;
+  IControl* pFocus = GetKeyboardFocus(&nodeIdx);
+
+  if (!pFocus || pFocus->IsHidden() || pFocus->IsDisabled())
+    return false;
+
+  if (pFocus->OnKeyDown(pFocus->GetRECT().MW(), pFocus->GetRECT().MH(), key))
+    return true;
+
+  IAccessibleNodeList nodes;
+  pFocus->GetAccessibleNodes(nodes);
+
+  if (nodeIdx >= static_cast<int>(nodes.size()))
+    return false;
+
+  const IAccessibleNode& node = nodes[nodeIdx];
+
+  // Sliders go up with the up arrow, but lists of options go to the next option with the down arrow
+  const bool isList = node.role == EAccessibleRole::RadioGroup || node.role == EAccessibleRole::TabList || node.role == EAccessibleRole::ComboBox;
+  const bool isAdjustable = isList || node.role == EAccessibleRole::Slider;
+  bool handled = false;
+
+  switch (key.VK)
+  {
+    case kVK_UP:
+      if (isAdjustable)
+        handled = pFocus->OnAccessibleAction(isList ? EAccessibleAction::Decrement : EAccessibleAction::Increment, nodeIdx);
+      break;
+    case kVK_DOWN:
+      if (isAdjustable)
+        handled = pFocus->OnAccessibleAction(isList ? EAccessibleAction::Increment : EAccessibleAction::Decrement, nodeIdx);
+      break;
+    case kVK_RIGHT:
+      if (isAdjustable)
+        handled = pFocus->OnAccessibleAction(EAccessibleAction::Increment, nodeIdx);
+      break;
+    case kVK_LEFT:
+      if (isAdjustable)
+        handled = pFocus->OnAccessibleAction(EAccessibleAction::Decrement, nodeIdx);
+      break;
+    case kVK_PRIOR:
+      if (node.role == EAccessibleRole::Slider)
+        handled = pFocus->OnAccessibleAction(EAccessibleAction::Increment, nodeIdx, 10.);
+      break;
+    case kVK_NEXT:
+      if (node.role == EAccessibleRole::Slider)
+        handled = pFocus->OnAccessibleAction(EAccessibleAction::Decrement, nodeIdx, 10.);
+      break;
+    case kVK_HOME:
+      if (node.hasNumericValue)
+        handled = pFocus->OnAccessibleAction(EAccessibleAction::SetValue, nodeIdx, node.min);
+      break;
+    case kVK_END:
+      if (node.hasNumericValue)
+        handled = pFocus->OnAccessibleAction(EAccessibleAction::SetValue, nodeIdx, node.max);
+      break;
+    case kVK_SPACE:
+    case kVK_RETURN:
+      if (!isList || node.role == EAccessibleRole::ComboBox)
+        handled = pFocus->OnAccessibleAction(EAccessibleAction::Click, nodeIdx);
+      break;
+    case kVK_ESCAPE:
+      SetKeyboardFocus(nullptr);
+      handled = true;
+      break;
+    default:
+      break;
+  }
+
+  // Using the keyboard reveals the focus ring, if the focus was set by clicking on the control
+  if (handled && key.VK != kVK_ESCAPE && GetKeyboardFocus() == pFocus)
+    SetKeyboardFocus(pFocus, nodeIdx, true);
+
+  return handled;
+}
+
+void IGraphics::DrawFocusRing(const IRECT& bounds)
+{
+  int nodeIdx = 0;
+  IControl* pFocus = GetKeyboardFocus(&nodeIdx);
+
+  if (!pFocus || pFocus->IsHidden())
+    return;
+
+  IRECT ringBounds = pFocus->GetRECT();
+
+  if (nodeIdx > 0)
+  {
+    IAccessibleNodeList nodes;
+    pFocus->GetAccessibleNodes(nodes);
+
+    if (nodeIdx < static_cast<int>(nodes.size()))
+      ringBounds = nodes[nodeIdx].bounds.Intersect(ringBounds);
+  }
+
+  // The ring is drawn inside the control's bounds, so that it is covered by the control's dirty rectangle
+  ringBounds.Pad(-1.f);
+
+  const IRECT clipBounds = bounds.Intersect(ringBounds.GetPadded(1.f));
+
+  if (clipBounds.W() <= 0.f || clipBounds.H() <= 0.f)
+    return;
+
+  PrepareRegion(clipBounds);
+  DrawRoundRect(mFocusRingColor, ringBounds, 2.f, nullptr, 2.f);
+  CompleteRegion(clipBounds);
 }
 
 bool IGraphics::OnKeyUp(float x, float y, const IKeyPress& key)
@@ -1309,6 +1642,9 @@ bool IGraphics::OnKeyUp(float x, float y, const IKeyPress& key)
 
 void IGraphics::OnDrop(const char* str, float x, float y)
 {
+  if (mDropHandlerFunc && mDropHandlerFunc({str}, x, y))
+    return;
+
   IControl* pControl = nullptr;
 
   for (auto c = NControls() - 1; c >= 0; --c)
@@ -1324,12 +1660,14 @@ void IGraphics::OnDrop(const char* str, float x, float y)
 
   if (!pControl)
     pControl = GetMouseControl(x, y, false);
-
   if (pControl) pControl->OnDrop(str);
 }
 
 void IGraphics::OnDropMultiple(const std::vector<const char*>& paths, float x, float y)
 {
+  if (mDropHandlerFunc && mDropHandlerFunc(paths, x, y))
+    return;
+
   IControl* pControl = nullptr;
 
   for (auto c = NControls() - 1; c >= 0; --c)
@@ -1345,7 +1683,6 @@ void IGraphics::OnDropMultiple(const std::vector<const char*>& paths, float x, f
 
   if (!pControl)
     pControl = GetMouseControl(x, y, false);
-
   if (pControl) pControl->OnDropMultiple(paths);
 }
 
@@ -1370,7 +1707,7 @@ int IGraphics::GetMouseControlIdx(float x, float y, bool mouseOver)
     {
       IControl* pControl = GetControl(c);
 
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(IPLUG_LIVE_EDIT)
       if(!mLiveEdit)
       {
 #endif
@@ -1384,7 +1721,7 @@ int IGraphics::GetMouseControlIdx(float x, float y, bool mouseOver)
             }
           }
         }
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(IPLUG_LIVE_EDIT)
       }
       else if (pControl->GetRECT().Contains(x, y) && pControl->GetParent() == nullptr)
       {
@@ -1429,14 +1766,14 @@ IControl* IGraphics::GetMouseControl(float x, float y, bool capture, bool mouseO
   
   int controlIdx = -1;
   
-  if (!pControl && mPopupControl && mPopupControl->GetExpanded())
+  if (!pControl && mPopupControl && mPopupControl->IsOpen())
     pControl = mPopupControl.get();
   
   if (!pControl && mTextEntryControl && mTextEntryControl->EditInProgress())
     pControl = mTextEntryControl.get();
   
   
-#if !defined(NDEBUG)
+#if !defined(NDEBUG) || defined(IPLUG_LIVE_EDIT)
   if (!pControl && mLiveEdit)
     pControl = mLiveEdit.get();
 #endif
@@ -1497,10 +1834,6 @@ void IGraphics::PopupHostContextMenuForParam(IControl* pControl, int paramIdx, f
 {
 #if defined OS_LINUX && (defined VST3_API || defined VST3C_API)
   ReleaseMouseCapture();
-  auto* api = dynamic_cast<VST3_API_BASE*>(GetDelegate());
-  if (!api || !api->GetView() || !api->GetView()->CanShowHostContextMenu())
-    return;
-  TraceVST3RunLoop("menu-enter", this);
 #endif
   IPopupMenu& contextMenu = mPromptPopupMenu;
   contextMenu.Clear();
@@ -1576,9 +1909,6 @@ void IGraphics::PopupHostContextMenuForParam(IControl* pControl, int paramIdx, f
 #endif
       pVST3ContextMenu->popup((Steinberg::UCoord) x, (Steinberg::UCoord) y);
       pVST3ContextMenu->release();
-#if defined OS_LINUX
-      TraceVST3RunLoop("menu-return", this);
-#endif
     }
 
 #else
@@ -1637,7 +1967,7 @@ void IGraphics::EnableTooltips(bool enable)
 
 void IGraphics::EnableLiveEdit(bool enable)
 {
-#ifndef NDEBUG
+#if !defined(NDEBUG) || defined(IPLUG_LIVE_EDIT)
   if (enable)
   {
     if (!mLiveEdit)
@@ -1789,7 +2119,7 @@ WDL_TypedBuf<uint8_t> IGraphics::LoadResource(const char* fileNameOrResID, const
 #endif
   if (resourceFound == EResourceLocation::kAbsolutePath)
   {
-    FILE* fd = fopenUTF8(path.Get(), "rb");
+    FILE* fd = fopen(path.Get(), "rb");
 
     if (!fd)
       return result;
@@ -2037,7 +2367,9 @@ void IGraphics::CreateTextEntry(IControl& control, const IText& text, const IREC
   else
     CreatePlatformTextEntry(paramIdx, text, bounds, control.GetTextEntryLength(), str);
   
-  mInTextEntry->SetDirty(false);
+  // a synchronous platform text entry (e.g. Linux) has already completed and cleared mInTextEntry
+  if (mInTextEntry)
+    mInTextEntry->SetDirty(false);
 }
 
 void IGraphics::DoCreatePopupMenu(IControl& control, IPopupMenu& menu, const IRECT& bounds, int valIdx, bool isContext)
@@ -2776,10 +3108,10 @@ void IGraphics::PathRoundRect(const IRECT& bounds, float cr)
 
 void IGraphics::PathEllipse(float x, float y, float r1, float r2, float angle)
 {
-  PathTransformSave();
-  
   if (r1 <= 0.0 || r2 <= 0.0)
     return;
+  
+  PathTransformSave();
   
   PathTransformTranslate(x, y);
   PathTransformRotate(angle);
@@ -3057,3 +3389,8 @@ void IGraphics::DoDrawSVG(const ISVG& svg, const IBlend* pBlend, const IColor* p
   }
 #endif
   }
+
+#ifdef IGRAPHICS_ACCESSKIT
+// Included here so that IGraphicsAccessibility.cpp doesn't have to be added to every project
+#include "IGraphicsAccessibility.cpp"
+#endif

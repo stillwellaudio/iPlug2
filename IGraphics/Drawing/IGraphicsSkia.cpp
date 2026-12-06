@@ -69,6 +69,8 @@
   #endif
 
 
+#elif defined OS_LINUX
+  #include "include/ports/SkFontMgr_fontconfig.h"
 #endif
 
 #if defined IGRAPHICS_GL
@@ -81,9 +83,6 @@
   #elif defined OS_WIN
     #include "include/gpu/ganesh/gl/win/GrGLMakeWinInterface.h"
     #pragma comment(lib, "opengl32.lib")
-  #elif defined OS_LINUX
-    #include <glad/glad.h>
-    #include "include/gpu/ganesh/gl/glx/GrGLMakeGLXInterface.h"
   #endif
 
 #endif
@@ -436,7 +435,7 @@ void IGraphicsSkia::OnViewInitialized(void* pContext)
 #elif defined OS_WIN
   auto glInterface = GrGLInterfaces::MakeWin();
 #elif defined OS_LINUX
-  auto glInterface = GrGLInterfaces::MakeGLX();
+  auto glInterface = GrGLMakeNativeInterface();
 #endif
   mGrContext = GrDirectContexts::MakeGL(glInterface);
 #elif defined IGRAPHICS_METAL
@@ -525,9 +524,11 @@ void IGraphicsSkia::BeginFrame()
     int fbo = 0, samples = 0, stencilBits = 0;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &fbo);
     glGetIntegerv(GL_SAMPLES, &samples);
-#ifdef IGRAPHICS_GL3
+#if defined IGRAPHICS_GL3 && !defined OS_LINUX
     glGetFramebufferAttachmentParameteriv(GL_DRAW_FRAMEBUFFER, GL_STENCIL, GL_FRAMEBUFFER_ATTACHMENT_STENCIL_SIZE, &stencilBits);
 #else
+    // On Linux the GL3 context is a compatibility profile, where the default
+    // GLX framebuffer's stencil size is read with GL_STENCIL_BITS.
     glGetIntegerv(GL_STENCIL_BITS, &stencilBits);
 #endif
     
@@ -584,6 +585,10 @@ void IGraphicsSkia::EndFrame()
     StretchDIBits(hdc, 0, 0, w, h, 0, 0, w, h, bmpInfo->bmiColors, bmpInfo, DIB_RGB_COLORS, SRCCOPY);
     ReleaseDC(hWnd, hdc);
     EndPaint(hWnd, &ps);
+  #elif defined OS_LINUX
+    SkPixmap pixels;
+    if (mSurface && mSurface->peekPixels(&pixels))
+      PresentCPUFrame(pixels);
   #else
     #error NOT IMPLEMENTED
   #endif
