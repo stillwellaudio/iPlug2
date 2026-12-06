@@ -51,6 +51,7 @@ if(APPLE)
     "-framework Foundation"
   )
 elseif(WIN32)
+  target_sources(iplug_clap_adapter_tests PRIVATE ${IPLUG2_ROOT}/WDL/win32_utf8.c)
   target_link_libraries(iplug_clap_adapter_tests PRIVATE Shlwapi)
 elseif(UNIX)
   find_package(Threads REQUIRED)
