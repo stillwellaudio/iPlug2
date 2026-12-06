@@ -38,7 +38,7 @@ cmake -S Tests/BusLayouts -B /private/tmp/iplug-bus-layout-tests \
 
 Set `-DBUS_LAYOUT_HOST_PROBES=ON` to build the five standalone probe bundles. This option does not install or sign bundles. `-DBUS_LAYOUT_AU_PARTITION_PROBE=ON` selects the AU-only multibus main/sidechain policy instead of the standard single-bus AU policy, using the same separate test component identity. Build it into a separate directory and install only one test AU variant at a time. AAX probe targets use the real installed SDK init/export implementation, but still require an actual host for controller and render qualification.
 
-`Dependencies/IPlug/download-clap-layout-sdks.sh` is an isolated pinned downloader for local CLAP probe dependencies. It is non-destructive and does not change vendored SDK gitlinks. Do not use it as a shipping dependency update mechanism.
+`cmake-common/scripts/download-clap-layout-sdks.sh` is an isolated pinned downloader for local CLAP probe dependencies. It is non-destructive and does not change vendored SDK gitlinks. Do not use it as a shipping dependency update mechanism.
 
 ## Interpretation
 
