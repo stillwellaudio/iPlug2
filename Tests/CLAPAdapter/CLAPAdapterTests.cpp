@@ -91,10 +91,11 @@ bool HostRequestResize(const clap_host_t*, uint32_t width, uint32_t height)
 }
 
 const clap_host_gui_t kHostGUI {
-  nullptr,
+  [](const clap_host_t*) {},
   HostRequestResize,
-  nullptr,
-  nullptr,
+  [](const clap_host_t*) { return true; },
+  [](const clap_host_t*) { return true; },
+  [](const clap_host_t*, bool) {},
 };
 
 const void* HostGetExtension(const clap_host_t*, const char* extensionId)

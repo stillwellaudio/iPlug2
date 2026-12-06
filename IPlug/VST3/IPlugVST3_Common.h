@@ -23,6 +23,15 @@ BEGIN_IPLUG_NAMESPACE
 struct IPlugVST3State
 {
   template <class T>
+  static auto ApplySavedBypass(T* pPlug, bool bypassed, int)
+    -> decltype(pPlug->RestoreHostBypass(bypassed), void())
+  {
+    pPlug->RestoreHostBypass(bypassed);
+  }
+
+  static void ApplySavedBypass(const void*, bool, ...) {}
+
+  template <class T>
   static bool GetState(T* pPlug, Steinberg::IBStream* pState)
   {
     if (!pState)
@@ -96,7 +105,7 @@ struct IPlugVST3State
       // Restore the processor's bypass with the controller's. The plug-in is
       // notified of the change on the processing thread (see
       // IPlugVST3ProcessorBase::Process()).
-      pPlug->RestoreHostBypass(savedBypass != 0);
+      ApplySavedBypass(pPlug, savedBypass != 0, 0);
 
       IPlugVST3ControllerBase* pController = dynamic_cast<IPlugVST3ControllerBase*>(pPlug);
 
