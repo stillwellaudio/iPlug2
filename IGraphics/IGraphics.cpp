@@ -1645,21 +1645,7 @@ void IGraphics::OnDrop(const char* str, float x, float y)
   if (mDropHandlerFunc && mDropHandlerFunc({str}, x, y))
     return;
 
-  IControl* pControl = nullptr;
-
-  for (auto c = NControls() - 1; c >= 0; --c)
-  {
-    IControl* pCandidate = GetControl(c);
-
-    if (!pCandidate->IsHidden() && pCandidate->IsDropTarget() && pCandidate->IsHit(x, y))
-    {
-      pControl = pCandidate;
-      break;
-    }
-  }
-
-  if (!pControl)
-    pControl = GetMouseControl(x, y, false);
+  IControl* pControl = GetMouseControl(x, y, false);
   if (pControl) pControl->OnDrop(str);
 }
 
@@ -1668,21 +1654,7 @@ void IGraphics::OnDropMultiple(const std::vector<const char*>& paths, float x, f
   if (mDropHandlerFunc && mDropHandlerFunc(paths, x, y))
     return;
 
-  IControl* pControl = nullptr;
-
-  for (auto c = NControls() - 1; c >= 0; --c)
-  {
-    IControl* pCandidate = GetControl(c);
-
-    if (!pCandidate->IsHidden() && pCandidate->IsDropTarget() && pCandidate->IsHit(x, y))
-    {
-      pControl = pCandidate;
-      break;
-    }
-  }
-
-  if (!pControl)
-    pControl = GetMouseControl(x, y, false);
+  IControl* pControl = GetMouseControl(x, y, false);
   if (pControl) pControl->OnDropMultiple(paths);
 }
 
