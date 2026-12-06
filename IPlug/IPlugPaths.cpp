@@ -19,11 +19,6 @@
 
 #if defined OS_WEB
 #include <emscripten/val.h>
-#elif defined OS_LINUX
-#include <cerrno>
-#include <unistd.h>
-#include <climits>
-#include <dlfcn.h>
 #elif defined OS_WIN
 #include <windows.h>
 #include <Shlobj.h>
@@ -31,6 +26,8 @@
 #elif defined OS_LINUX
 #include "IPlugLinuxPathUtils.h"
 
+#include <cerrno>
+#include <climits>
 #include <dlfcn.h>
 #include <limits.h>
 #include <unistd.h>
