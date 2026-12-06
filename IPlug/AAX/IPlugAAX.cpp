@@ -249,6 +249,7 @@ AAX_Result IPlugAAX::EffectInit()
     if (!CommitBusLayout(std::move(candidate))) return AAX_ERROR_INVALID_ARGUMENT;
   }
   OnReset();
+  mEffectInitialized = true;
   
   return AAX_SUCCESS;
 }
@@ -643,7 +644,8 @@ void IPlugAAX::RenderAudio(AAX_SIPlugRenderInfo* pRenderInfo, const TParamValPai
     ProcessBuffers(0.0f, numSamples);
     // Keep the dry latency line in sync while the wet path is active so
     // host-driven wet/dry bypass fades do not pick up stale delayed input.
-    PassThroughBuffers(PLUG_SAMPLE_DST(0.), numSamples);
+    if (!handlesHostBypassInternally)
+      PassThroughBuffers(PLUG_SAMPLE_DST(0.), numSamples);
     LEAVE_PARAMS_MUTEX
     mMeterLevelOut = GetOutputBufferMaxValue(pRenderInfo, numSamples);
     *pRenderInfo->mMeters[0] = fmax(mMeterLevelIn, *pRenderInfo->mMeters[0]);
@@ -846,7 +848,37 @@ AAX_Result IPlugAAX::NotificationReceived (AAX_CTypeID type, const void* pData, 
 //      break;
 //    case AAX_eNotificationEvent_SideChainBeingDisconnected:
 //      break;
-//    case AAX_eNotificationEvent_SignalLatencyChanged:
+    case AAX_eNotificationEvent_SignalLatencyChanged:
+    {
+      mHasPendingLatencyRequest = false;
+      int32_t hostLatency = GetLatency();
+      if (Controller() && Controller()->GetSignalLatency(&hostLatency) == AAX_SUCCESS)
+      {
+        const int clampedLatency = hostLatency > 0 ? static_cast<int>(hostLatency) : 0;
+        if (clampedLatency != GetLatency())
+          IPlugProcessor::SetLatency(clampedLatency);
+        OnHostLatencyChanged(clampedLatency);
+      }
+      break;
+    }
+    case AAX_eNotificationEvent_DelayCompensationState:
+    {
+      if (pData && size >= sizeof(int32_t))
+      {
+        const bool enabled = (*static_cast<const int32_t*>(pData) != 0);
+        SetHostDelayCompensationEnabled(enabled);
+        OnHostDelayCompensationChanged(enabled);
+        if (!enabled && DefersLatencyChangesUntilHostAck() && mHasPendingLatencyRequest)
+        {
+          const int pending = mPendingLatencyRequest;
+          mHasPendingLatencyRequest = false;
+          if (pending != GetLatency())
+            IPlugProcessor::SetLatency(pending);
+          OnHostLatencyChanged(pending);
+        }
+      }
+      break;
+    }
     default:
       break;
   }
@@ -898,9 +930,35 @@ bool IPlugAAX::EditorResize(int viewWidth, int viewHeight)
 
 void IPlugAAX::SetLatency(int latency)
 {
-  Controller()->SetSignalLatency(latency);
-  
-  IPlugProcessor::SetLatency(latency); // will update delay time
+  if (latency < 0)
+    latency = 0;
+
+  if (mEffectInitialized)
+  {
+    if (!mHasPendingLatencyRequest && latency == GetLatency())
+      return;
+    if (mHasPendingLatencyRequest && latency == mPendingLatencyRequest)
+      return;
+  }
+
+  if (Controller())
+    Controller()->SetSignalLatency(latency);
+
+  // Per AAX SDK (AAX_IController::SetSignalLatency), when Delay Compensation is
+  // enabled Pro Tools may defer applying the requested latency until it sends
+  // AAX_eNotificationEvent_SignalLatencyChanged. Plug-ins opting into the
+  // handshake wait for that notification before switching algorithmic latency.
+  if (DefersLatencyChangesUntilHostAck() && mEffectInitialized && GetHostDelayCompensationEnabled())
+  {
+    mPendingLatencyRequest = latency;
+    mHasPendingLatencyRequest = true;
+    return;
+  }
+
+  mHasPendingLatencyRequest = false;
+  if (latency != GetLatency())
+    IPlugProcessor::SetLatency(latency); // wait-free publish for PassThroughBuffers
+  OnHostLatencyChanged(latency);
 }
 
 bool IPlugAAX::SendMidiMsg(const IMidiMsg& msg)

@@ -7,6 +7,8 @@
 #include <iostream>
 #include <cstdlib>
 #include <cmath>
+#include <atomic>
+#include <thread>
 
 #define CHECK(x) do { if (!(x)) { std::cerr << __LINE__ << ": " << #x << '\n'; std::abort(); } } while (0)
 using namespace iplug;
@@ -326,6 +328,186 @@ void CheckRouting()
     CHECK(host.references == 1);
   }
 }
+class LatencyHandshakeProbe final : public IPlugAAX
+{
+public:
+  LatencyHandshakeProbe(bool deferAck, bool internalBypass, int initLatency)
+  : IPlugAAX(InstanceInfo{}, Config(1, 0, "2-2", "LatencyProbe", "LatencyProbe", "Test", 0, 1, 2,
+      0, false, false, false, true, 0, false, 0, 0, false, 0, 0, 0, 0, "", "", nullptr))
+  , mDeferAck(deferAck), mInternalBypass(internalBypass), mInitLatency(initLatency)
+  {
+    GetParam(0)->InitDouble("Gain", 1., 0., 2., 0.01);
+  }
+  ~LatencyHandshakeProbe() { if (initialized) Uninitialize(); }
+  AAX_Result Start(AAXTestHost& host) { initialized = true; return Initialize(host.Unknown()); }
+  AAX_ITransport* TestTransport() { return AAX_CEffectParameters::Transport(); }
+
+  bool HandlesHostBypassInternally() const override { return mInternalBypass; }
+  void OnHostBypassChanged(bool bypassed) override { lastHostBypass = bypassed; ++hostBypassEvents; }
+  bool DefersLatencyChangesUntilHostAck() const override { return mDeferAck; }
+  void OnHostLatencyChanged(int samples) override { lastAckLatency = samples; ++ackCount; }
+  void OnHostDelayCompensationChanged(bool enabled) override { lastDelayComp = enabled; ++delayCompEvents; }
+  void OnReset() override { SetLatency(mInitLatency); }
+  void ProcessBlock(sample** inputs, sample** outputs, int frames) override
+  {
+    ++renders;
+    for (int c = 0; c < 2; ++c)
+      for (int f = 0; f < frames; ++f)
+        outputs[c][f] = lastHostBypass ? inputs[c][f] : inputs[c][f] * 0.5;
+  }
+
+  std::atomic<int> renders {0};
+  int ackCount = 0;
+  int lastAckLatency = -1;
+  int delayCompEvents = 0;
+  bool lastDelayComp = true;
+  int hostBypassEvents = 0;
+  bool lastHostBypass = false;
+
+private:
+  bool initialized = false;
+  bool mDeferAck = false;
+  bool mInternalBypass = false;
+  int mInitLatency = 0;
+};
+
+void CheckLatencyHandshakeAndConcurrency()
+{
+  // 1. AAX dynamic latency handshake: SignalLatencyChanged & DelayCompensationState.
+  {
+    AAXTestHost host;
+    LatencyHandshakeProbe probe(/*deferAck=*/true, /*internalBypass=*/true, /*initLatency=*/64);
+    CHECK(probe.Start(host) == AAX_SUCCESS);
+    CHECK(host.latency == 64);
+    CHECK(probe.GetLatency() == 64);
+    CHECK(probe.ackCount == 1 && probe.lastAckLatency == 64);
+
+    // During playback with ADC enabled, SetLatency requests via Controller()->SetSignalLatency
+    // but defers updating GetLatency() / OnHostLatencyChanged() until SignalLatencyChanged.
+    probe.SetLatency(128);
+    CHECK(host.latency == 128);
+    CHECK(probe.GetLatency() == 64);
+    CHECK(probe.ackCount == 1);
+
+    CHECK(probe.NotificationReceived(AAX_eNotificationEvent_SignalLatencyChanged, nullptr, 0) == AAX_SUCCESS);
+    CHECK(probe.GetLatency() == 128);
+    CHECK(probe.ackCount == 2 && probe.lastAckLatency == 128);
+
+    // Queue another latency change, then disable Delay Compensation: pending change flushes immediately.
+    probe.SetLatency(256);
+    CHECK(host.latency == 256);
+    CHECK(probe.GetLatency() == 128);
+    CHECK(probe.ackCount == 2);
+
+    int32_t adcOff = 0;
+    CHECK(probe.NotificationReceived(AAX_eNotificationEvent_DelayCompensationState, &adcOff, sizeof(adcOff)) == AAX_SUCCESS);
+    CHECK(probe.delayCompEvents == 1 && !probe.lastDelayComp && !probe.GetHostDelayCompensationEnabled());
+    CHECK(probe.GetLatency() == 256);
+    CHECK(probe.ackCount == 3 && probe.lastAckLatency == 256);
+
+    // While ADC is disabled, SetLatency applies immediately without waiting for SignalLatencyChanged.
+    probe.SetLatency(96);
+    CHECK(host.latency == 96);
+    CHECK(probe.GetLatency() == 96);
+    CHECK(probe.ackCount == 4 && probe.lastAckLatency == 96);
+
+    // Re-enabling ADC restores deferred handshake behavior.
+    int32_t adcOn = 1;
+    CHECK(probe.NotificationReceived(AAX_eNotificationEvent_DelayCompensationState, &adcOn, sizeof(adcOn)) == AAX_SUCCESS);
+    CHECK(probe.delayCompEvents == 2 && probe.lastDelayComp && probe.GetHostDelayCompensationEnabled());
+    probe.SetLatency(192);
+    CHECK(host.latency == 192);
+    CHECK(probe.GetLatency() == 96);
+    CHECK(probe.ackCount == 4);
+    CHECK(probe.NotificationReceived(AAX_eNotificationEvent_SignalLatencyChanged, nullptr, 0) == AAX_SUCCESS);
+    CHECK(probe.GetLatency() == 192);
+    CHECK(probe.ackCount == 5 && probe.lastAckLatency == 192);
+
+    // 2. HandlesHostBypassInternally: keeps ProcessBlock running and notifies OnHostBypassChanged.
+    std::vector<float> inL(64, 0.5f), inR(64, -0.5f), outL(64, 0.f), outR(64, 0.f);
+    float* ins[2] = {inL.data(), inR.data()};
+    float* outs[2] = {outL.data(), outR.data()};
+    int32_t frames = 64;
+    int64_t state = 0;
+    float meterValues[2]{};
+    float* meters[2] = {meterValues, meterValues + 1};
+    AAXTestTransportNode transport(probe.TestTransport());
+    AAX_SIPlugPrivateData privateData{};
+    AAX_SIPlugRenderInfo info{};
+    info.mAudioInputs = ins; info.mAudioOutputs = outs; info.mNumSamples = &frames;
+    info.mCurrentStateNum = &state; info.mTransportNode = &transport;
+    info.mMeters = meters; info.mPrivateData = &privateData;
+    CHECK(probe.ResetFieldData(AAX_FIELD_INDEX(AAX_SIPlugRenderInfo, mPrivateData), &privateData, sizeof(privateData)) == AAX_SUCCESS);
+    AAX_SIPlugRenderInfo* instances[] = {&info};
+
+    {
+      realtimecheck::Scope guard;
+      AAX_CIPlugParameters::StaticRenderAudio(instances, instances + 1);
+    }
+    CHECK(probe.renders.load() == 1 && outL[0] == 0.25f && outR[0] == -0.25f);
+
+    AAX_CString bypassId; CHECK(probe.GetParameterIDFromIndex(0, &bypassId) == AAX_SUCCESS);
+    CHECK(probe.UpdateParameterNormalizedValue(bypassId.CString(), 1., AAX_eUpdateSource_Unspecified) == AAX_SUCCESS);
+    {
+      realtimecheck::Scope guard;
+      AAX_CIPlugParameters::StaticRenderAudio(instances, instances + 1);
+    }
+    CHECK(probe.renders.load() == 2 && probe.hostBypassEvents == 1 && probe.lastHostBypass);
+    CHECK(outL[0] == 0.5f && outR[0] == -0.5f);
+
+    CHECK(probe.UpdateParameterNormalizedValue(bypassId.CString(), 0., AAX_eUpdateSource_Unspecified) == AAX_SUCCESS);
+    {
+      realtimecheck::Scope guard;
+      AAX_CIPlugParameters::StaticRenderAudio(instances, instances + 1);
+    }
+    CHECK(probe.renders.load() == 3 && probe.hostBypassEvents == 2 && !probe.lastHostBypass);
+    CHECK(outL[0] == 0.25f && outR[0] == -0.25f);
+  }
+
+  // 3. Concurrent SetLatency() on UI thread vs. RenderAudio() (including PassThroughBuffers / mLatencyDelay)
+  // on audio thread: must remain crash-free, race-free, and zero-allocation on the audio thread.
+  {
+    AAXTestHost host;
+    LatencyHandshakeProbe probe(/*deferAck=*/false, /*internalBypass=*/false, /*initLatency=*/55);
+    CHECK(probe.Start(host) == AAX_SUCCESS);
+
+    std::vector<float> inL(64, 0.25f), inR(64, -0.25f), outL(64, 0.f), outR(64, 0.f);
+    float* ins[2] = {inL.data(), inR.data()};
+    float* outs[2] = {outL.data(), outR.data()};
+    int32_t frames = 64;
+    int64_t state = 0;
+    float meterValues[2]{};
+    float* meters[2] = {meterValues, meterValues + 1};
+    AAXTestTransportNode transport(probe.TestTransport());
+    AAX_SIPlugPrivateData privateData{};
+    AAX_SIPlugRenderInfo info{};
+    info.mAudioInputs = ins; info.mAudioOutputs = outs; info.mNumSamples = &frames;
+    info.mCurrentStateNum = &state; info.mTransportNode = &transport;
+    info.mMeters = meters; info.mPrivateData = &privateData;
+    CHECK(probe.ResetFieldData(AAX_FIELD_INDEX(AAX_SIPlugRenderInfo, mPrivateData), &privateData, sizeof(privateData)) == AAX_SUCCESS);
+    AAX_SIPlugRenderInfo* instances[] = {&info};
+
+    std::atomic<bool> stop {false};
+    std::thread audioThread([&]() {
+      for (int i = 0; i < 4000; ++i)
+      {
+        realtimecheck::Scope guard;
+        AAX_CIPlugParameters::StaticRenderAudio(instances, instances + 1);
+      }
+      stop.store(true, std::memory_order_release);
+    });
+
+    const int latencies[] = {0, 47, 55, 58, 206, 310, 313, 512, 16, 1024};
+    int step = 0;
+    while (!stop.load(std::memory_order_acquire))
+    {
+      probe.SetLatency(latencies[step % 10]);
+      ++step;
+    }
+    audioThread.join();
+    CHECK(probe.renders.load() == 4000);
+  }
+}
 }
 
 namespace iplug
@@ -363,6 +545,7 @@ int main()
         selected->aaxAudioSuiteID != c.aaxAudioSuiteID) return 1;
   }
   CheckRouting();
-  std::cout << "AAX SDK controller lifecycle and static render: 27 speaker stems, HOA 1-7, sidechain, 2 aux buses, bypass/fade/latency, null channels, parameter change, instrument, instance batch, rejection and block bounds passed\n";
+  CheckLatencyHandshakeAndConcurrency();
+  std::cout << "AAX SDK controller lifecycle and static render: 27 speaker stems, HOA 1-7, sidechain, 2 aux buses, bypass/fade/latency, null channels, parameter change, instrument, instance batch, rejection, block bounds, latency handshake, internal host bypass and concurrent SetLatency passed\n";
   return 0;
 }

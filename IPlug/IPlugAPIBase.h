@@ -10,6 +10,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstring>
 #include <cstdint>
 #include <memory>
@@ -117,6 +118,22 @@ public:
   /** Override and return true if host bypass should continue through the plug-in's normal ProcessBlock() path,
    * instead of wrapper-managed passthrough/crossfade. */
   virtual bool HandlesHostBypassInternally() const { return false; }
+
+  /** Override and return true if the plug-in defers applying dynamic algorithmic latency changes
+   * until the host acknowledges the new latency via OnHostLatencyChanged() (e.g. Pro Tools AAX
+   * AAX_eNotificationEvent_SignalLatencyChanged while Delay Compensation is enabled). */
+  virtual bool DefersLatencyChangesUntilHostAck() const { return false; }
+
+  /** Called when the host confirms/applies a signal latency value (e.g. AAX
+   * AAX_eNotificationEvent_SignalLatencyChanged, or immediately when the host does not defer
+   * latency changes or has Delay Compensation disabled). */
+  virtual void OnHostLatencyChanged(int samples) { (void) samples; }
+
+  /** Called when the host's delay compensation enable state changes (AAX Pro Tools 12.6+). */
+  virtual void OnHostDelayCompensationChanged(bool enabled) { (void) enabled; }
+
+  /** @return \c true if the host reports delay compensation is enabled (default \c true). */
+  bool GetHostDelayCompensationEnabled() const { return mHostDelayCompensationEnabled.load(std::memory_order_relaxed); }
     
 #pragma mark - Methods you can call - some of which have custom implementations in the API classes, some implemented in IPlugAPIBase.cpp
   /** SetParameterValue is called from the UI in the middle of a parameter change gesture (possibly via delegate) in order to update a parameter's value.
@@ -235,9 +252,13 @@ private:
   friend class IPlugWasmDSP;
   friend class IPlugTestAPI; // Tests/Automated headless test harness
 
+protected:
+  void SetHostDelayCompensationEnabled(bool enabled) { mHostDelayCompensationEnabled.store(enabled, std::memory_order_relaxed); }
+
 private:
   WDL_String mParamDisplayStr;
   std::unique_ptr<Timer> mTimer;
+  std::atomic<bool> mHostDelayCompensationEnabled {true};
   
   IPlugQueue<ParamTuple> mParamChangeFromProcessor {PARAM_TRANSFER_SIZE};
   IPlugQueue<IMidiMsg> mMidiMsgsFromEditor {MIDI_TRANSFER_SIZE}; // a queue of midi messages generated in the editor by clicking keyboard UI etc
