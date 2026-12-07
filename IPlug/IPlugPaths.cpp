@@ -43,10 +43,12 @@ BEGIN_IPLUG_NAMESPACE
  // Helper for getting a known folder in UTF8
 void GetKnownFolder(WDL_String &path, int identifier, int flags = 0)
 {
-  wchar_t wideBuffer[1024];
+  wchar_t wideBuffer[1024] = { L'\0' };
 
-  SHGetFolderPathW(NULL, identifier, NULL, flags, wideBuffer);
-  UTF16ToUTF8(path, wideBuffer);
+  if (SUCCEEDED(SHGetFolderPathW(NULL, identifier, NULL, flags, wideBuffer)))
+    UTF16ToUTF8(path, wideBuffer);
+  else
+    path.Set("");
 }
 
 static void GetModulePath(HMODULE hModule, WDL_String& path)
@@ -89,11 +91,15 @@ void BundleResourcePath(WDL_String& path, HMODULE pExtra)
 #ifdef VST3_API
   GetModulePath(pExtra, path);
 #ifdef ARCH_64BIT
-  path.SetLen(path.GetLength() - strlen("x86_64-win/"));
+  constexpr size_t suffixLen = sizeof("x86_64-win/") - 1;
 #else
-  path.SetLen(path.GetLength() - strlen("arm64ec-win/"));
+  constexpr size_t suffixLen = sizeof("arm64ec-win/") - 1;
 #endif
-  path.Append("Resources\\");
+  if (path.GetLength() >= static_cast<int>(suffixLen))
+  {
+    path.SetLen(path.GetLength() - static_cast<int>(suffixLen));
+    path.Append("Resources\\");
+  }
 #endif
 }
 
@@ -159,8 +165,14 @@ static BOOL CALLBACK EnumResNameProc(HMODULE module, LPCWSTR type, LPWSTR name, 
       WDL_String searchName(search->mName);
 
       //strip off extra quotes
-      WDL_String strippedName((UTF16AsUTF8(name).Get() + 1));
-      strippedName.SetLen(strippedName.GetLength() - 1);
+      UTF16AsUTF8 utf8Name(name);
+      const char* rawName = utf8Name.Get();
+      const size_t rawLen = rawName ? strlen(rawName) : 0;
+      WDL_String strippedName;
+      if (rawLen >= 2)
+        strippedName.Set(rawName + 1, static_cast<int>(rawLen - 2));
+      else if (rawLen > 0)
+        strippedName.Set(rawName);
 
       // convert the stripped name to lower case (the search is already lower case)
       UTF16ToUTF8(strippedName, UTF8AsUTF16(strippedName).ToLowerCase().Get());

@@ -221,6 +221,8 @@ tresult PLUGIN_API IPlugVST3Processor::notify(IMessage* message)
   {
     if (message->getAttributes()->getBinary("D", data, size) == kResultOk)
     {
+      if (size > static_cast<uint32>(MAX_SYSEX_SIZE))
+        return kResultFalse;
       int64 offset = 0;
       message->getAttributes()->getInt("O", offset);
       SysExData sysex {(int) offset, (int) size, data};

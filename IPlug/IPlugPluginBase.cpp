@@ -488,7 +488,7 @@ void IPluginBase::ModifyCurrentPreset(const char* name)
     
     if (CStringHasContents(name))
     {
-      strcpy(pPreset->mName, name);
+      snprintf(pPreset->mName, MAX_PRESET_NAME_LEN, "%s", name);
     }
   }
 }
@@ -587,12 +587,18 @@ int IPluginBase::UnserializePresets(const IByteChunk& chunk, int startPos)
   {
     IPreset* pPreset = mPresets.Get(i);
     pos = chunk.GetStr(name, pos);
+    if (pos < 0)
+      break;
     // The name length comes from the chunk; never copy past the fixed buffer.
     snprintf(pPreset->mName, MAX_PRESET_NAME_LEN, "%s", name.Get());
     
     Trace(TRACELOC, "%d %s", i, pPreset->mName);
     
-    pos = chunk.Get<bool>(&(pPreset->mInitialized), pos);
+    uint8_t initialized = 0;
+    pos = chunk.Get(&initialized, pos);
+    if (pos < 0)
+      break;
+    pPreset->mInitialized = (initialized != 0);
     if (pPreset->mInitialized)
     {
       pos = UnserializeState(chunk, pos);
@@ -695,6 +701,9 @@ void IPluginBase::DumpMakePresetFromNamedParamsSrc(const char* filename, const c
 
 void IPluginBase::DumpPresetBlob(const char* filename) const
 {
+  if (mCurrentPresetIdx < 0 || mCurrentPresetIdx >= mPresets.GetSize())
+    return;
+
   FILE* fp = fopen(filename, "a");
   
   if (!fp)
@@ -703,14 +712,14 @@ void IPluginBase::DumpPresetBlob(const char* filename) const
   int idx = GetCurrentPresetIdx();
   fprintf(fp, "MakePresetFromBlob(\"%s\", \"", GetPresetName(idx));
   
-  char buf[MAX_BLOB_LENGTH];
-  
   IByteChunk* pPresetChunk = &mPresets.Get(mCurrentPresetIdx)->mChunk;
-  uint8_t* byteStart = pPresetChunk->GetData();
+  const int chunkSize = pPresetChunk->Size();
+  const size_t encodedLen = (chunkSize > 0) ? (4 * ((static_cast<size_t>(chunkSize) + 2) / 3) + 1) : 1;
+  std::vector<char> buf(encodedLen, '\0');
+  if (chunkSize > 0 && pPresetChunk->GetData())
+    wdl_base64encode(pPresetChunk->GetData(), buf.data(), chunkSize);
   
-  wdl_base64encode(byteStart, buf, pPresetChunk->Size());
-  
-  fprintf(fp, "%s\", %i);\n", buf, pPresetChunk->Size());
+  fprintf(fp, "%s\", %i);\n", buf.data(), chunkSize);
   fclose(fp);
 }
 
@@ -723,6 +732,8 @@ bool IPluginBase::SavePresetAsFXP(const char* file) const
   if (CStringHasContents(file))
   {
     FILE* fp = fopen(file, "wb");
+    if (!fp)
+      return false;
     
     IByteChunk pgm;
     
@@ -733,9 +744,8 @@ bool IPluginBase::SavePresetAsFXP(const char* file) const
     int32_t pluginID = WDL_bswap32(GetUniqueID());
     int32_t pluginVersion = WDL_bswap32(GetPluginVersion(true));
     int32_t numParams = WDL_bswap32(NParams());
-    char prgName[28];
-    memset(prgName, 0, 28);
-    strcpy(prgName, GetPresetName(GetCurrentPresetIdx()));
+    char prgName[28] = {};
+    strncpy(prgName, GetPresetName(GetCurrentPresetIdx()), sizeof(prgName) - 1);
     
     pgm.Put(&chunkMagic);
     
@@ -796,6 +806,8 @@ bool IPluginBase::SaveBankAsFXB(const char* file) const
   if (CStringHasContents(file))
   {
     FILE* fp = fopen(file, "wb");
+    if (!fp)
+      return false;
     
     IByteChunk bnk;
     
@@ -858,9 +870,8 @@ bool IPluginBase::SaveBankAsFXB(const char* file) const
       {
         IPreset* pPreset = mPresets.Get(p);
         
-        char prgName[28];
-        memset(prgName, 0, 28);
-        strcpy(prgName, pPreset->mName);
+        char prgName[28] = {};
+        strncpy(prgName, pPreset->mName, sizeof(prgName) - 1);
         
         bnk.Put(&chunkMagic);
         //byteSize = WDL_bswap32(20 + 28 + (NParams() * 4) );
@@ -911,14 +922,19 @@ bool IPluginBase::LoadPresetFromFXP(const char* file)
       fileSize = ftell(fp);
       rewind(fp);
       
-      if (fileSize <= 0) // ftell error (-1) or empty file: nothing valid to parse
+      if (fileSize <= 0 || fileSize > std::numeric_limits<int>::max()) // ftell error (-1), empty, or >INT_MAX
       {
         fclose(fp);
         return false;
       }
 
-      pgm.Resize((int) fileSize);
-      const bool readOK = fread(pgm.GetData(), fileSize, 1, fp) == 1;
+      pgm.Resize(static_cast<int>(fileSize));
+      if (pgm.Size() != static_cast<int>(fileSize) || !pgm.GetData())
+      {
+        fclose(fp);
+        return false;
+      }
+      const bool readOK = fread(pgm.GetData(), static_cast<size_t>(fileSize), 1, fp) == 1;
       
       fclose(fp);
 
@@ -927,14 +943,14 @@ bool IPluginBase::LoadPresetFromFXP(const char* file)
       
       int pos = 0;
       
-      int32_t chunkMagic;
+      int32_t chunkMagic = 0;
       int32_t byteSize = 0;
-      int32_t fxpMagic;
-      int32_t fxpVersion;
-      int32_t pluginID;
-      int32_t pluginVersion;
-      int32_t numParams;
-      char prgName[28];
+      int32_t fxpMagic = 0;
+      int32_t fxpVersion = 0;
+      int32_t pluginID = 0;
+      int32_t pluginVersion = 0;
+      int32_t numParams = 0;
+      char prgName[29] = {};
       
       pos = pgm.Get(&chunkMagic, pos);
       chunkMagic = WDL_bswap_if_le(chunkMagic);
@@ -951,7 +967,9 @@ bool IPluginBase::LoadPresetFromFXP(const char* file)
       pos = pgm.Get(&numParams, pos);
       numParams = WDL_bswap_if_le(numParams);
       pos = pgm.GetBytes(prgName, 28, pos);
+      prgName[28] = '\0';
       
+      if (pos < 0) return false;
       if (chunkMagic != 'CcnK') return false;
       if (fxpVersion != kFXPVersionNum) return false; // TODO: what if a host saves as a different version?
       if (pluginID != GetUniqueID()) return false;
@@ -960,12 +978,14 @@ bool IPluginBase::LoadPresetFromFXP(const char* file)
       
       if (DoesStateChunks() && fxpMagic == 'FPCh')
       {
-        int32_t chunkSize;
+        int32_t chunkSize = 0;
         pos = pgm.Get(&chunkSize, pos);
+        if (pos < 0) return false;
         chunkSize = WDL_bswap_if_le(chunkSize);
         
         IByteChunk::GetIPlugVerFromChunk(pgm, pos);
-        UnserializeState(pgm, pos);
+        if (UnserializeState(pgm, pos) < 0)
+          return false;
         ModifyCurrentPreset(prgName);
         RestorePreset(GetCurrentPresetIdx());
         InformHostOfPresetChange();
@@ -974,15 +994,19 @@ bool IPluginBase::LoadPresetFromFXP(const char* file)
       }
       else if (fxpMagic == 'FxCk') // Due to the big Endian-ness of FXP/FXB format we cannot call SerializeParams()
       {
+        if (static_cast<size_t>(pgm.Size() - pos) < static_cast<size_t>(NParams()) * sizeof(int32_t))
+          return false;
         ENTER_PARAMS_MUTEX
         for (int i = 0; i< NParams(); i++)
         {
           WDL_EndianFloat v32;
           pos = pgm.Get(&v32.int32, pos);
+          if (pos < 0) break;
           v32.int32 = WDL_bswap_if_le(v32.int32);
           GetParam(i)->SetNormalized((double) v32.f);
         }
         LEAVE_PARAMS_MUTEX
+        if (pos < 0) return false;
         
         ModifyCurrentPreset(prgName);
         RestorePreset(GetCurrentPresetIdx());
@@ -1011,14 +1035,19 @@ bool IPluginBase::LoadBankFromFXB(const char* file)
       fileSize = ftell(fp);
       rewind(fp);
       
-      if (fileSize <= 0) // ftell error (-1) or empty file: nothing valid to parse
+      if (fileSize <= 0 || fileSize > std::numeric_limits<int>::max()) // ftell error (-1), empty, or >INT_MAX
       {
         fclose(fp);
         return false;
       }
 
-      bnk.Resize((int) fileSize);
-      const bool readOK = fread(bnk.GetData(), fileSize, 1, fp) == 1;
+      bnk.Resize(static_cast<int>(fileSize));
+      if (bnk.Size() != static_cast<int>(fileSize) || !bnk.GetData())
+      {
+        fclose(fp);
+        return false;
+      }
+      const bool readOK = fread(bnk.GetData(), static_cast<size_t>(fileSize), 1, fp) == 1;
       
       fclose(fp);
 
@@ -1027,14 +1056,14 @@ bool IPluginBase::LoadBankFromFXB(const char* file)
       
       int pos = 0;
       
-      int32_t chunkMagic;
+      int32_t chunkMagic = 0;
       int32_t byteSize = 0;
-      int32_t fxbMagic;
-      int32_t fxbVersion;
-      int32_t pluginID;
-      int32_t pluginVersion;
-      int32_t numPgms;
-      int32_t currentPgm;
+      int32_t fxbMagic = 0;
+      int32_t fxbVersion = 0;
+      int32_t pluginID = 0;
+      int32_t pluginVersion = 0;
+      int32_t numPgms = 0;
+      int32_t currentPgm = 0;
       char future[124];
       memset(future, 0, 124);
       
@@ -1056,6 +1085,7 @@ bool IPluginBase::LoadBankFromFXB(const char* file)
       currentPgm = WDL_bswap_if_le(currentPgm);
       pos = bnk.GetBytes(future, 124, pos);
       
+      if (pos < 0) return false;
       if (chunkMagic != 'CcnK') return false;
       //if (fxbVersion != kFXBVersionNum) return false; // TODO: what if a host saves as a different version?
       if (pluginID != GetUniqueID()) return false;
@@ -1064,26 +1094,30 @@ bool IPluginBase::LoadBankFromFXB(const char* file)
       
       if (DoesStateChunks() && fxbMagic == 'FBCh')
       {
-        int32_t chunkSize;
+        int32_t chunkSize = 0;
         pos = bnk.Get(&chunkSize, pos);
+        if (pos < 0) return false;
         chunkSize = WDL_bswap_if_le(chunkSize);
         
         IByteChunk::GetIPlugVerFromChunk(bnk, pos);
-        UnserializePresets(bnk, pos);
+        if (UnserializePresets(bnk, pos) < 0)
+          return false;
         //RestorePreset(currentPgm);
         InformHostOfPresetChange();
         return true;
       }
       else if (fxbMagic == 'FxBk') // Due to the big Endian-ness of FXP/FXB format we cannot call SerializeParams()
       {
-        int32_t chunkMagic;
-        int32_t byteSize;
-        int32_t fxpMagic;
-        int32_t fxpVersion;
-        int32_t pluginID;
-        int32_t pluginVersion;
-        int32_t numParams;
-        char prgName[28];
+        if (numPgms < 0 || numPgms > NPresets()) return false;
+
+        int32_t chunkMagic = 0;
+        int32_t byteSize = 0;
+        int32_t fxpMagic = 0;
+        int32_t fxpVersion = 0;
+        int32_t pluginID = 0;
+        int32_t pluginVersion = 0;
+        int32_t numParams = 0;
+        char prgName[29] = {};
         
         for(int i = 0; i<numPgms; i++)
         {
@@ -1108,12 +1142,16 @@ bool IPluginBase::LoadBankFromFXB(const char* file)
           pos = bnk.Get(&numParams, pos);
           numParams = WDL_bswap_if_le(numParams);
           
+          if (pos < 0) return false;
           if (chunkMagic != 'CcnK') return false;
           if (fxpMagic != 'FxCk') return false;
           if (fxpVersion != kFXPVersionNum) return false;
           if (numParams != NParams()) return false;
           
           pos = bnk.GetBytes(prgName, 28, pos);
+          prgName[28] = '\0';
+          if (pos < 0 || static_cast<size_t>(bnk.Size() - pos) < static_cast<size_t>(NParams()) * sizeof(int32_t))
+            return false;
           
           RestorePreset(i);
           
@@ -1122,10 +1160,12 @@ bool IPluginBase::LoadBankFromFXB(const char* file)
           {
             WDL_EndianFloat v32;
             pos = bnk.Get(&v32.int32, pos);
+            if (pos < 0) break;
             v32.int32 = WDL_bswap_if_le(v32.int32);
             GetParam(j)->SetNormalized((double) v32.f);
           }
           LEAVE_PARAMS_MUTEX
+          if (pos < 0) return false;
           
           ModifyCurrentPreset(prgName);
         }

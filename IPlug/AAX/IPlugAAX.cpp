@@ -760,6 +760,8 @@ AAX_Result IPlugAAX::GetChunkSize(AAX_CTypeID chunkID, uint32_t* pSize) const
 AAX_Result IPlugAAX::GetChunk(AAX_CTypeID chunkID, AAX_SPlugInChunk* pChunk) const
 {
   TRACE
+  if (!pChunk)
+    return AAX_ERROR_NULL_ARGUMENT;
 
   if (chunkID == GetUniqueID())
   {
@@ -770,7 +772,8 @@ AAX_Result IPlugAAX::GetChunk(AAX_CTypeID chunkID, AAX_SPlugInChunk* pChunk) con
     if (SerializeState(chunk))
     {
       pChunk->fSize = chunk.Size();
-      memcpy(pChunk->fData, chunk.GetData(), chunk.Size());
+      if (chunk.Size() > 0 && chunk.GetData())
+        memcpy(pChunk->fData, chunk.GetData(), static_cast<size_t>(chunk.Size()));
       return AAX_SUCCESS;
     }
   }
@@ -818,6 +821,8 @@ AAX_Result IPlugAAX::SetChunk(AAX_CTypeID chunkID, const AAX_SPlugInChunk* pChun
 AAX_Result IPlugAAX::CompareActiveChunk(const AAX_SPlugInChunk* pChunk, AAX_CBoolean* pIsEqual) const
 {
   TRACE
+  if (!pChunk || !pIsEqual)
+    return AAX_ERROR_NULL_ARGUMENT;
 
   if (pChunk->fChunkID != GetUniqueID())
   {
@@ -825,7 +830,13 @@ AAX_Result IPlugAAX::CompareActiveChunk(const AAX_SPlugInChunk* pChunk, AAX_CBoo
     return AAX_SUCCESS;
   }
 
-  *pIsEqual = CompareState((const unsigned char*) pChunk->fData, 0);
+  if (pChunk->fSize < 0)
+  {
+    *pIsEqual = false;
+    return AAX_SUCCESS;
+  }
+
+  *pIsEqual = CompareStateBounded((const uint8_t*) pChunk->fData, 0, pChunk->fSize);
     
   return AAX_SUCCESS;
 }

@@ -53,20 +53,28 @@ struct ControlRamp
    * @param nFrames The number of samples to be written. */
   void Write(float* buffer, int startIdx, int nFrames)
   {
+    if (!buffer || nFrames <= 0)
+      return;
+
+    const int clampedStart = std::max(0, std::min(transitionStart, nFrames));
+    const int clampedEnd = std::max(clampedStart, std::min(transitionEnd, nFrames));
+
     float val = static_cast<float>(startValue);
     float dv = (transitionEnd > transitionStart) ? static_cast<float>((endValue - startValue)/(transitionEnd - transitionStart)) : 0.f;
 
-    for(int i=startIdx; i<startIdx + transitionStart && i<startIdx + nFrames; ++i)
+    for(int i=startIdx; i<startIdx + clampedStart; ++i)
     {
       buffer[i] = val;
     }
-    for(int i=startIdx + transitionStart; i<startIdx + transitionEnd && i<startIdx + nFrames; ++i)
+    if (clampedStart > transitionStart)
+      val += dv * static_cast<float>(clampedStart - transitionStart);
+    for(int i=startIdx + clampedStart; i<startIdx + clampedEnd; ++i)
     {
       val += dv;
       buffer[i] = val;
     }
     val = static_cast<float>(endValue);
-    for(int i=startIdx + transitionEnd; i<startIdx + nFrames; ++i)
+    for(int i=startIdx + clampedEnd; i<startIdx + nFrames; ++i)
     {
       buffer[i] = val;
     }

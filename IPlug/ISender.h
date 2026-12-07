@@ -141,7 +141,7 @@ public:
   void SetWindowSizeMs(double timeMs, double sampleRate)
   {
     mWindowSizeMs = static_cast<float>(timeMs);
-    mWindowSize = static_cast<int>(timeMs * 0.001 * sampleRate);
+    mWindowSize = std::max(1, static_cast<int>(timeMs * 0.001 * sampleRate));
   }
   
   /** Queue peaks from sample buffers into the sender This can be called on the realtime audio thread.
@@ -152,6 +152,8 @@ public:
    @param chanOffset the starting channel */
   void ProcessBlock(sample** inputs, int nFrames, int ctrlTag = kNoTag, int nChans = MAXNC, int chanOffset = 0)
   {
+    if (!inputs || nFrames <= 0 || chanOffset < 0 || nChans <= 0 || chanOffset + nChans > MAXNC || mWindowSize <= 0)
+      return;
     for (auto s = 0; s < nFrames; s++)
     {
       if (mCount == 0)
@@ -270,7 +272,7 @@ public:
   void SetWindowSizeMs(double timeMs, double sampleRate)
   {
     mWindowSizeMs = static_cast<float>(timeMs);
-    mWindowSize = static_cast<int>(timeMs * 0.001 * sampleRate);
+    mWindowSize = std::max(1, static_cast<int>(timeMs * 0.001 * sampleRate));
     mCount = 0;
 
     for (auto i=0; i<MAXNC; i++)
@@ -295,6 +297,8 @@ public:
    @param chanOffset the starting channel */
   void ProcessBlock(sample** inputs, int nFrames, int ctrlTag = kNoTag, int nChans = MAXNC, int chanOffset = 0)
   {
+    if (!inputs || nFrames <= 0 || chanOffset < 0 || nChans <= 0 || chanOffset + nChans > MAXNC || mWindowSize <= 0)
+      return;
     for (auto s = 0; s < nFrames; s++)
     {
       for (auto c = chanOffset; c < (chanOffset + nChans); c++)
@@ -457,6 +461,8 @@ public:
    @param chanOffset the starting channel */
   void ProcessBlock(sample** inputs, int nFrames, int ctrlTag = kNoTag, int nChans = MAXNC, int chanOffset = 0)
   {
+    if (!inputs || nFrames <= 0 || chanOffset < 0 || nChans <= 0 || chanOffset + nChans > MAXNC || mBufferSize <= 0 || mBufferSize > MAXBUF)
+      return;
     for (auto s = 0; s < nFrames; s++)
     {
       if (mBufCount == mBufferSize)

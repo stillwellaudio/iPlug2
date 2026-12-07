@@ -55,9 +55,16 @@ struct IPlugAU::CStrLocal : WDL_TypedBuf<char>
   {
     if (cfStr)
     {
-      Resize((int) CFStringGetLength(cfStr) + 1);
-      CFStringGetCString(cfStr, Get(), GetSize(), kCFStringEncodingUTF8);
+      const CFIndex maxLen = CFStringGetMaximumSizeForEncoding(CFStringGetLength(cfStr), kCFStringEncodingUTF8) + 1;
+      if (maxLen > 0 && maxLen <= std::numeric_limits<int>::max() && ResizeOK(static_cast<int>(maxLen)))
+      {
+        if (!CFStringGetCString(cfStr, Get(), GetSize(), kCFStringEncodingUTF8))
+          Get()[0] = '\0';
+        return;
+      }
     }
+    if (ResizeOK(1))
+      Get()[0] = '\0';
   }
 };
 
@@ -88,26 +95,34 @@ inline void IPlugAU::PutDataInDict(CFMutableDictionaryRef pDict, const char* key
 
 inline bool IPlugAU::GetNumberFromDict(CFDictionaryRef pDict, const char* key, void* pNumber, CFNumberType type)
 {
+  if (!pDict)
+    return false;
   CFStrLocal cfKey(key);
-  CFNumberRef pValue = (CFNumberRef) CFDictionaryGetValue(pDict, cfKey.Get());
-  if (pValue)
+  CFTypeRef pValue = CFDictionaryGetValue(pDict, cfKey.Get());
+  if (pValue && CFGetTypeID(pValue) == CFNumberGetTypeID())
   {
-    CFNumberGetValue(pValue, type, pNumber);
-    return true;
+    return CFNumberGetValue(static_cast<CFNumberRef>(pValue), type, pNumber);
   }
   return false;
 }
 
 inline bool IPlugAU::GetStrFromDict(CFDictionaryRef pDict, const char* key, char* value, size_t valueSize)
 {
-  CFStrLocal cfKey(key);
-  CFStringRef pValue = (CFStringRef) CFDictionaryGetValue(pDict, cfKey.Get());
-  if (pValue)
+  if (!value || valueSize == 0)
+    return false;
+  if (!pDict)
   {
-    CStrLocal cStr(pValue);
+    value[0] = '\0';
+    return false;
+  }
+  CFStrLocal cfKey(key);
+  CFTypeRef pValue = CFDictionaryGetValue(pDict, cfKey.Get());
+  if (pValue && CFGetTypeID(pValue) == CFStringGetTypeID())
+  {
+    CStrLocal cStr(static_cast<CFStringRef>(pValue));
     // The string comes from host-supplied (possibly user-edited) data; never
     // copy past the caller's buffer.
-    snprintf(value, valueSize, "%s", cStr.Get());
+    snprintf(value, valueSize, "%s", cStr.Get() ? cStr.Get() : "");
     return true;
   }
   value[0] = '\0';
@@ -116,13 +131,19 @@ inline bool IPlugAU::GetStrFromDict(CFDictionaryRef pDict, const char* key, char
 
 inline bool IPlugAU::GetDataFromDict(CFDictionaryRef pDict, const char* key, IByteChunk* pChunk)
 {
+  if (!pDict || !pChunk)
+    return false;
   CFStrLocal cfKey(key);
-  CFDataRef pData = (CFDataRef) CFDictionaryGetValue(pDict, cfKey.Get());
-  if (pData)
+  CFTypeRef pValue = CFDictionaryGetValue(pDict, cfKey.Get());
+  if (pValue && CFGetTypeID(pValue) == CFDataGetTypeID())
   {
+    CFDataRef pData = static_cast<CFDataRef>(pValue);
     CFIndex n = CFDataGetLength(pData);
-    pChunk->Resize((int) n);
-    memcpy(pChunk->GetData(), CFDataGetBytePtr(pData), n);
+    if (n < 0 || n > std::numeric_limits<int>::max())
+      return false;
+    pChunk->Clear();
+    if (n > 0 && pChunk->PutBytes(CFDataGetBytePtr(pData), static_cast<int>(n)) < 0)
+      return false;
     return true;
   }
   return false;
@@ -992,13 +1013,15 @@ OSStatus IPlugAU::GetProperty(AudioUnitPropertyID propID, AudioUnitScope scope, 
       if (pData && scope == kAudioUnitScope_Global)
       {
         AudioUnitParameterIDName* pIDName = (AudioUnitParameterIDName*) pData;
+        if (pIDName->inID >= static_cast<AudioUnitParameterID>(NParams()))
+          return kAudioUnitErr_InvalidParameter;
         char cStr[MAX_PARAM_NAME_LEN];
         ENTER_PARAMS_MUTEX
-        strcpy(cStr, GetParam(pIDName->inID)->GetName());
+        snprintf(cStr, sizeof(cStr), "%s", GetParam(pIDName->inID)->GetName());
         LEAVE_PARAMS_MUTEX
         if (pIDName->inDesiredLength != kAudioUnitParameterName_Full)
         {
-          int n = std::min<int>(MAX_PARAM_NAME_LEN - 1, pIDName->inDesiredLength);
+          int n = std::clamp<int>(pIDName->inDesiredLength, 0, MAX_PARAM_NAME_LEN - 1);
           cStr[n] = '\0';
         }
         pIDName->outName = CFStringCreateWithCString(0, cStr, kCFStringEncodingUTF8);
@@ -1362,12 +1385,14 @@ OSStatus IPlugAU::SetProperty(AudioUnitPropertyID propID, AudioUnitScope scope, 
     //NO_OP(kAudioUnitProperty_ContextName);               // 25,
     case kAudioUnitProperty_ContextName:
     {
+      if (!pData || !pDataSize || *pDataSize < sizeof(CFStringRef))
+        return kAudioUnitErr_InvalidPropertyValue;
       CFStringRef inStr = *(CFStringRef*) pData;
-      CFIndex bufferSize = CFStringGetLength(inStr) + 1; // The +1 is for having space for the string to be NUL terminated
-      char buffer[bufferSize];
-      if (CFStringGetCString(inStr, buffer, bufferSize, kCFStringEncodingUTF8))
+      if (inStr && CFGetTypeID(inStr) == CFStringGetTypeID())
       {
-          mTrackName.Set(buffer);
+        CStrLocal cStr(inStr);
+        if (cStr.Get())
+          mTrackName.Set(cStr.Get());
       }
       return noErr;
     }
@@ -1609,6 +1634,9 @@ OSStatus IPlugAU::GetState(CFPropertyListRef* ppPropList)
 
 OSStatus IPlugAU::SetState(CFPropertyListRef pPropList)
 {
+  if (!pPropList || CFGetTypeID(pPropList) != CFDictionaryGetTypeID())
+    return kAudioUnitErr_InvalidPropertyValue;
+
   CFDictionaryRef pDict = (CFDictionaryRef) pPropList;
   int version, type, subtype, mfr;
   char presetName[64];
@@ -2242,21 +2270,33 @@ bool IPlugAU::SendMidiMsgs(WDL_TypedBuf<IMidiMsg>& msgs)
 {
   bool result = false;
   
-  if(mMidiCallback.midiOutputCallback == nullptr)
+  if (mMidiCallback.midiOutputCallback == nullptr || msgs.GetSize() <= 0)
     return false;
   
+  const size_t msgCount = static_cast<size_t>(msgs.GetSize());
+  constexpr size_t kPerPacketOverhead = sizeof(MIDIPacket) + 4;
+  if (msgCount > (static_cast<size_t>(std::numeric_limits<int>::max()) - sizeof(MIDIPacketList)) / (3 * kPerPacketOverhead))
+    return false;
+  const int allocSize = static_cast<int>(sizeof(MIDIPacketList) + msgCount * 3 * kPerPacketOverhead);
+
   WDL_HeapBuf heapBuf;
-  MIDIPacketList* pPktlist = (MIDIPacketList*) heapBuf.ResizeOK(msgs.GetSize() * 3);
+  MIDIPacketList* pPktlist = (MIDIPacketList*) heapBuf.ResizeOK(allocSize);
+  if (!pPktlist)
+    return false;
   MIDIPacket* pPkt = MIDIPacketListInit(pPktlist);
-  ByteCount listSize = heapBuf.GetSize();
+  ByteCount listSize = static_cast<ByteCount>(heapBuf.GetSize());
     
   IMidiMsg* pMsg = msgs.Get();
-  for (int i = 0; i < msgs.GetSize(); ++i, ++pMsg)
+  for (int i = 0; i < msgs.GetSize() && pPkt; ++i, ++pMsg)
   {
     pPkt = MIDIPacketListAdd(pPktlist, listSize, pPkt, pMsg->mOffset /* TODO: is this correct? */, 1, &pMsg->mStatus);
-    pPkt = MIDIPacketListAdd(pPktlist, listSize, pPkt, pMsg->mOffset /* TODO: is this correct? */, 1, &pMsg->mData1);
-    pPkt = MIDIPacketListAdd(pPktlist, listSize, pPkt, pMsg->mOffset /* TODO: is this correct? */, 1, &pMsg->mData2);
+    if (pPkt)
+      pPkt = MIDIPacketListAdd(pPktlist, listSize, pPkt, pMsg->mOffset /* TODO: is this correct? */, 1, &pMsg->mData1);
+    if (pPkt)
+      pPkt = MIDIPacketListAdd(pPktlist, listSize, pPkt, pMsg->mOffset /* TODO: is this correct? */, 1, &pMsg->mData2);
   }
+  if (!pPkt)
+    return false;
   
   if(mMidiCallback.midiOutputCallback)
   {
@@ -2273,25 +2313,33 @@ bool IPlugAU::SendSysEx(const ISysEx& sysEx)
 {
   bool result = false;
 
-  if(mMidiCallback.midiOutputCallback == nullptr)
+  if (mMidiCallback.midiOutputCallback == nullptr || sysEx.mSize <= 0 || !sysEx.mData || sysEx.mSize > 65536)
     return false;
 
-  assert(sysEx.mSize <= 65536); // maximum packet list size
-  
+  const size_t totalBytes = static_cast<size_t>(sysEx.mSize);
+  const size_t nPackets = (totalBytes + 255) / 256;
+  const int allocSize = static_cast<int>(sizeof(MIDIPacketList) + totalBytes + nPackets * (sizeof(MIDIPacket) + 4));
+
   WDL_HeapBuf heapBuf;
-  MIDIPacketList* pPktlist = (MIDIPacketList*) heapBuf.ResizeOK(sysEx.mSize);
+  MIDIPacketList* pPktlist = (MIDIPacketList*) heapBuf.ResizeOK(allocSize);
+  if (!pPktlist)
+    return false;
   MIDIPacket* pPkt = MIDIPacketListInit(pPktlist);
   
-  ByteCount listSize = heapBuf.GetSize();
-  ByteCount bytesLeft = listSize;
+  const ByteCount listSize = static_cast<ByteCount>(heapBuf.GetSize());
+  ByteCount bytesLeft = totalBytes;
+  const uint8_t* pSrc = sysEx.mData;
   
-  while (bytesLeft) {
-    ByteCount packetSize = listSize < 256 ? listSize : 256;
-    pPkt = MIDIPacketListAdd(pPktlist, listSize, pPkt, sysEx.mOffset /* TODO: is this correct? */, packetSize, sysEx.mData);
+  while (bytesLeft > 0 && pPkt)
+  {
+    const ByteCount packetSize = bytesLeft < 256 ? bytesLeft : 256;
+    pPkt = MIDIPacketListAdd(pPktlist, listSize, pPkt, sysEx.mOffset /* TODO: is this correct? */, packetSize, pSrc);
+    pSrc += packetSize;
     bytesLeft -= packetSize;
   }
   
-  assert(pPkt != nullptr);
+  if (!pPkt)
+    return false;
   
   if(mMidiCallback.midiOutputCallback)
   {

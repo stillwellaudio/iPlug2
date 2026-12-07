@@ -63,13 +63,13 @@ VoiceInputEvent MidiSynth::MidiMessageToEventBasic(const IMidiMsg& msg)
     case IMidiMsg::kPolyAftertouch:
     {
       event.mAction = kPressureAction;
-      event.mValue = mAfterTouchLUT[msg.PolyAfterTouch()];
+      event.mValue = mAfterTouchLUT[Clip(msg.PolyAfterTouch(), 0, 127)];
       break;
     }
     case IMidiMsg::kChannelAftertouch:
     {
       event.mAction = kPressureAction;
-      event.mValue = mAfterTouchLUT[msg.ChannelAfterTouch()];
+      event.mValue = mAfterTouchLUT[Clip(msg.ChannelAfterTouch(), 0, 127)];
       mChannelStates[event.mAddress.mChannel].pressure = event.mValue;
       break;
     }
@@ -158,7 +158,7 @@ VoiceInputEvent MidiSynth::MidiMessageToEventMPE(const IMidiMsg& msg)
     else if(isChannelPressure)
     {
       event.mAction = kPressureAction;
-      event.mValue = mAfterTouchLUT[msg.ChannelAfterTouch()];
+      event.mValue = mAfterTouchLUT[Clip(msg.ChannelAfterTouch(), 0, 127)];
       pChannelValue = &ChannelState::pressure;
     }
     else if(isTimbre)

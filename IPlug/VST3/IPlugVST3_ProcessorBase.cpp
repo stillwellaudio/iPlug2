@@ -195,7 +195,7 @@ void IPlugVST3ProcessorBase::ProcessMidiOut(IPlugQueue<SysExData>& sysExQueue, S
   mMidiOutputQueue.Flush(numSamples);
   
   // Output SYSEX from the editor, which has bypassed the processors' ProcessSysEx()
-  if (sysExQueue.ElementsAvailable())
+  if (pOutputEvents && sysExQueue.ElementsAvailable())
   {
     Event toAdd = {0};
     
@@ -409,7 +409,7 @@ void IPlugVST3ProcessorBase::ProcessAudio(ProcessData& data, ProcessSetup& setup
     {
       SetChannelConnections(ERoute::kInput, 0, MaxNChannels(ERoute::kInput), false);
 
-      if (ins.size() > 1)
+      if (ins.size() > 1 && data.numInputs > 1)
       {
         if (ins[1].get()->isActive()) // Sidechain is active
         {
@@ -441,7 +441,7 @@ void IPlugVST3ProcessorBase::ProcessAudio(ProcessData& data, ProcessSetup& setup
       }
     }
     
-    for (int outBus = 0, chanOffset = 0; outBus < data.numOutputs; outBus++)
+    for (int outBus = 0, chanOffset = 0; outBus < data.numOutputs && outBus < static_cast<int>(outs.size()); outBus++)
     {
       int busChannels = data.outputs[outBus].numChannels;
       SetChannelConnections(ERoute::kOutput, chanOffset, busChannels, outs[outBus].get()->isActive());

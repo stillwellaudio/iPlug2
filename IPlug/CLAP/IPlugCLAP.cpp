@@ -252,6 +252,8 @@ bool IPlugCLAP::SendMidiMsg(const IMidiMsg& msg)
 
 bool IPlugCLAP::SendSysEx(const ISysEx& msg)
 {
+  if (msg.mSize < 0 || msg.mSize > MAX_SYSEX_SIZE || (msg.mSize > 0 && !msg.mData))
+    return false;
   // TODO - don't copy the data
   SysExData data(msg.mOffset, msg.mSize, msg.mData);
   mSysExToHost.Add(data);
@@ -562,17 +564,28 @@ clap_process_status IPlugCLAP::process(const clap_process* pProcess) noexcept
   }
   else
   {
+  if (nFrames > static_cast<uint32_t>(GetBlockSize()))
+    return CLAP_PROCESS_ERROR;
+
+  const uint32_t maxAudioIO = static_cast<uint32_t>(format64 ? mAudioIO64.GetSize() : mAudioIO32.GetSize());
+  if (nIns > maxAudioIO || nOuts > maxAudioIO)
+    return CLAP_PROCESS_ERROR;
+
   SetChannelConnections(ERoute::kInput, 0, MaxNChannels(ERoute::kInput), false);
   SetChannelConnections(ERoute::kInput, 0, nIns, true);
 
   if (nIns > 0)
   {
+    if (!pProcess->audio_inputs)
+      return CLAP_PROCESS_ERROR;
     // Copy and attach buffer pointers
     if (format64)
     {
       for (uint32_t i = 0, k = 0; i < pProcess->audio_inputs_count; i++)
       {
         auto bus = pProcess->audio_inputs[i];
+        if (bus.channel_count > 0 && !bus.data64)
+          return CLAP_PROCESS_ERROR;
         
         for (uint32_t j = 0; j < bus.channel_count; j++, k++)
         {
@@ -581,7 +594,7 @@ clap_process_status IPlugCLAP::process(const clap_process* pProcess) noexcept
           // For local tail processing check for non-zero inputs
 
           if (localTail && insQuiet)
-            insQuiet = InputIsSilent(bus.data64[j], nFrames);
+            insQuiet = !bus.data64[j] || InputIsSilent(bus.data64[j], nFrames);
         }
       }
       
@@ -592,6 +605,8 @@ clap_process_status IPlugCLAP::process(const clap_process* pProcess) noexcept
       for (uint32_t i = 0, k = 0; i < pProcess->audio_inputs_count; i++)
       {
         auto bus = pProcess->audio_inputs[i];
+        if (bus.channel_count > 0 && !bus.data32)
+          return CLAP_PROCESS_ERROR;
 
         for (uint32_t j = 0; j < bus.channel_count; j++, k++)
         {
@@ -599,7 +614,7 @@ clap_process_status IPlugCLAP::process(const clap_process* pProcess) noexcept
           
           // For local tail processing check for non-zero inputs
           if (localTail && insQuiet)
-            insQuiet = InputIsSilent(bus.data32[j], nFrames);
+            insQuiet = !bus.data32[j] || InputIsSilent(bus.data32[j], nFrames);
         }
       }
       
@@ -612,12 +627,16 @@ clap_process_status IPlugCLAP::process(const clap_process* pProcess) noexcept
 
   if (nOuts > 0)
   {
+    if (!pProcess->audio_outputs)
+      return CLAP_PROCESS_ERROR;
     // Copy and attach buffer pointers
     if (format64)
     {
       for (uint32_t i = 0, k = 0; i < pProcess->audio_outputs_count; i++)
       {
         auto bus = pProcess->audio_outputs[i];
+        if (bus.channel_count > 0 && !bus.data64)
+          return CLAP_PROCESS_ERROR;
         for (uint32_t j = 0; j < bus.channel_count; j++, k++)
           mAudioIO64.Get()[k] = bus.data64[j];
       }
@@ -629,6 +648,8 @@ clap_process_status IPlugCLAP::process(const clap_process* pProcess) noexcept
       for (uint32_t i = 0, k = 0; i < pProcess->audio_outputs_count; i++)
       {
         auto bus = pProcess->audio_outputs[i];
+        if (bus.channel_count > 0 && !bus.data32)
+          return CLAP_PROCESS_ERROR;
         for (uint32_t j = 0; j < bus.channel_count; j++, k++)
           mAudioIO32.Get()[k] = bus.data32[j];
       }
@@ -726,7 +747,10 @@ bool IPlugCLAP::stateLoad(const clap_istream* pStream) noexcept
   IByteChunk chunk;
     
   while ((bytesRead = pStream->read(pStream, buffer, bytesPerBlock)) > 0)
-    chunk.PutBytes(buffer, static_cast<int>(bytesRead));
+  {
+    if (bytesRead > bytesPerBlock || chunk.PutBytes(buffer, static_cast<int>(bytesRead)) < 0)
+      return false;
+  }
 
   if (bytesRead != 0 || chunk.Size() == 0)
     return false;
@@ -964,9 +988,13 @@ void IPlugCLAP::ProcessInputEvents(const clap_input_events* pInputEvents) noexce
           if (!pSysexEvent->buffer && pSysexEvent->size > 0)
             break;
 
-          ISysEx sysEx(pEvent->time, pSysexEvent->buffer, pSysexEvent->size);
+          if (pSysexEvent->size > static_cast<uint32_t>(std::numeric_limits<int>::max()))
+            break;
+
+          ISysEx sysEx(pEvent->time, pSysexEvent->buffer, static_cast<int>(pSysexEvent->size));
           ProcessSysEx(sysEx);
-          mSysExDataFromProcessor.PushFromArgs(sysEx.mOffset, sysEx.mSize, sysEx.mData);
+          if (pSysexEvent->size <= static_cast<uint32_t>(MAX_SYSEX_SIZE))
+            mSysExDataFromProcessor.PushFromArgs(sysEx.mOffset, sysEx.mSize, sysEx.mData);
           break;
         }
           
@@ -1047,9 +1075,10 @@ void IPlugCLAP::ProcessOutputEvents(const clap_output_events* pOutputEvents, int
     
   ProcessOutputParams(pOutputEvents);
   
-  if (pOutputEvents)
+  if (pOutputEvents && pOutputEvents->try_push)
   {
     clap_event_header_t header;
+    size_t sysExOutIdx = 0;
 
     while (mMidiToHost.ToDo() || mSysExToHost.ToDo())
     {
@@ -1069,19 +1098,24 @@ void IPlugCLAP::ProcessOutputEvents(const clap_output_events* pOutputEvents, int
       
       if (sysExOffset <= midiMsgOffset)
       {
-        auto data = mSysExToHost.Peek();
-        
-        uint32_t dataSize = static_cast<uint32_t>(data.mSize);
-        
-        header.size = sizeof(clap_event_midi_sysex);
-        header.time = data.mOffset;
-        header.space_id = CLAP_CORE_EVENT_SPACE_ID;
-        header.type = CLAP_EVENT_MIDI_SYSEX;
-        header.flags = 0;
-        
-        clap_event_midi_sysex sysex_event { header, 0, data.mData, dataSize };
-        
-        pOutputEvents->try_push(pOutputEvents, &sysex_event.header);
+        if (sysExOutIdx < kMaxSysExOutPerBlock)
+        {
+          mSysExOutBlock[sysExOutIdx] = mSysExToHost.Peek();
+          const auto& data = mSysExOutBlock[sysExOutIdx];
+          ++sysExOutIdx;
+          
+          uint32_t dataSize = static_cast<uint32_t>(std::max(0, data.mSize));
+          
+          header.size = sizeof(clap_event_midi_sysex);
+          header.time = data.mOffset;
+          header.space_id = CLAP_CORE_EVENT_SPACE_ID;
+          header.type = CLAP_EVENT_MIDI_SYSEX;
+          header.flags = 0;
+          
+          clap_event_midi_sysex sysex_event { header, 0, data.mData, dataSize };
+          
+          pOutputEvents->try_push(pOutputEvents, &sysex_event.header);
+        }
         
         mSysExToHost.Remove();
       }
@@ -1091,7 +1125,6 @@ void IPlugCLAP::ProcessOutputEvents(const clap_output_events* pOutputEvents, int
         auto status = msg.mStatus;
     
         // Construct output stream
-        header.size = sizeof(clap_event_param_value);
         header.time = msg.mOffset;
         header.space_id = CLAP_CORE_EVENT_SPACE_ID;
         header.type = CLAP_EVENT_MIDI;
@@ -1105,12 +1138,14 @@ void IPlugCLAP::ProcessOutputEvents(const clap_output_events* pOutputEvents, int
 
         if (header.type == CLAP_EVENT_NOTE_ON || header.type == CLAP_EVENT_NOTE_OFF)
         {
+          header.size = sizeof(clap_event_note);
           int16_t channel = static_cast<int16_t>(msg.Channel());
           clap_event_note note_event { header, -1, 0,  channel, msg.mData1, static_cast<double>(msg.mData2) / 127.0};
           pOutputEvents->try_push(pOutputEvents, &note_event.header);
         }
         else
         {
+          header.size = sizeof(clap_event_midi);
           clap_event_midi midi_event { header, 0, { status, msg.mData1, msg.mData2 } };
           pOutputEvents->try_push(pOutputEvents, &midi_event.header);
         }

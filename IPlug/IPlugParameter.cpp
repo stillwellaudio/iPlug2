@@ -144,9 +144,9 @@ void IParam::InitDouble(const char* name, double defaultVal, double minVal, doub
 //  assert(CStringHasContents(mName) && "Parameter already initialised!");
 //  assert(CStringHasContents(name) && "Parameter must be given a name!");
 
-  strcpy(mName, name);
-  strcpy(mLabel, label);
-  strcpy(mParamGroup, group);
+  snprintf(mName, MAX_PARAM_NAME_LEN, "%s", name ? name : "");
+  snprintf(mLabel, MAX_PARAM_LABEL_LEN, "%s", label ? label : "");
+  snprintf(mParamGroup, MAX_PARAM_NAME_LEN, "%s", group ? group : "");
   
   // N.B. apply stepping and constraints to the default value (and store the result)
   mMin = minVal;
@@ -231,7 +231,7 @@ void IParam::Init(const IParam& p, const char* searchStr, const char* replaceStr
     
     if(pos)
     {
-      int insertionPos = static_cast<int>(str.Get() - pos);
+      int insertionPos = static_cast<int>(pos - str.Get());
       str.DeleteSub(insertionPos, static_cast<int>(strlen(searchStr)));
       str.Insert(replaceStr, insertionPos);
     }
@@ -255,10 +255,11 @@ void IParam::Init(const IParam& p, const char* searchStr, const char* replaceStr
 void IParam::SetDisplayText(double value, const char* str)
 {
   int n = mDisplayTexts.GetSize();
-  mDisplayTexts.Resize(n + 1);
+  if (!mDisplayTexts.Resize(n + 1) || mDisplayTexts.GetSize() != n + 1)
+    return;
   DisplayText* pDT = mDisplayTexts.Get() + n;
   pDT->mValue = value;
-  strcpy(pDT->mText, str);
+  snprintf(pDT->mText, MAX_PARAM_DISPLAY_LEN, "%s", str ? str : "");
 }
 
 void IParam::SetDisplayPrecision(int precision)

@@ -590,12 +590,13 @@ VstIntPtr VSTCALLBACK IPlugVST2::VSTDispatcher(AEffect *pEffect, VstInt32 opCode
     }
     case effSetChunk:
     {
-      if (ptr)
+      if (ptr && value >= 0 && value <= std::numeric_limits<int>::max())
       {
         bool isBank = (!idx);
         IByteChunk& chunk = (isBank ? _this->mBankState : _this->mState);
-        chunk.Resize((int) value);
-        memcpy(chunk.GetData(), ptr, value);
+        chunk.Clear();
+        if (value > 0 && chunk.PutBytes(ptr, static_cast<int>(value)) < 0)
+          return 0;
         int pos = 0;
         int iplugVer = IByteChunk::GetIPlugVerFromChunk(chunk, pos);
         isBank &= (iplugVer >= 0x010000);
@@ -952,7 +953,9 @@ VstIntPtr VSTCALLBACK IPlugVST2::VSTDispatcher(AEffect *pEffect, VstInt32 opCode
     }
     case effGetProgramNameIndexed:
     {
-      strcpy((char*) ptr, _this->GetPresetName(idx));
+      if (!ptr)
+        return 0;
+      snprintf((char*) ptr, kVstMaxProgNameLen, "%s", _this->GetPresetName(idx));
       return (CStringHasContents((char*) ptr) ? 1 : 0);
     }
     case effSetProgramName:
@@ -969,7 +972,7 @@ VstIntPtr VSTCALLBACK IPlugVST2::VSTDispatcher(AEffect *pEffect, VstInt32 opCode
       if (ptr)
       {
         int idx = _this->GetCurrentPresetIdx();
-        strcpy((char*) ptr, _this->GetPresetName(idx));
+        snprintf((char*) ptr, kVstMaxProgNameLen, "%s", _this->GetPresetName(idx));
       }
       return 0;
     }

@@ -45,6 +45,7 @@ public:
     if (mLinuxAttached || mOwner.GetUI())
       mOwner.CloseWindow();
 #endif
+    mOwner.ClearView(this);
     mOwner.release();
   }
   
@@ -193,6 +194,7 @@ public:
 #endif
     if (mOwner.HasUI())
       mOwner.CloseWindow();
+    mOwner.ClearView(this);
     return CPluginView::removed();
   }
 

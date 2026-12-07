@@ -557,6 +557,9 @@ void IPlugProcessor::AttachBuffers(ERoute direction, int idx, int n, PLUG_SAMPLE
 
 void IPlugProcessor::AttachBuffers(ERoute direction, int idx, int n, PLUG_SAMPLE_SRC** ppData, int nFrames)
 {
+  if (!ppData || idx < 0 || n <= 0 || nFrames < 0 || nFrames > mBlockSize)
+    return;
+
   WDL_PtrList<IChannelData<>>& channelData = mChannelData[direction];
 
   const auto endIdx = std::min(idx + n, channelData.GetSize());
@@ -570,7 +573,11 @@ void IPlugProcessor::AttachBuffers(ERoute direction, int idx, int n, PLUG_SAMPLE
       if (direction == ERoute::kInput)
       {
         PLUG_SAMPLE_DST* pScratch = pChannel->mScratchBuf.Get();
-        CastCopy(pScratch, *(ppData++), nFrames);
+        PLUG_SAMPLE_SRC* pSrc = *(ppData++);
+        if (pScratch && pSrc && nFrames > 0)
+          CastCopy(pScratch, pSrc, nFrames);
+        else if (pScratch && nFrames > 0)
+          memset(pScratch, 0, static_cast<size_t>(nFrames) * sizeof(PLUG_SAMPLE_DST));
         *(pChannel->mData) = pScratch;
       }
       else // output
@@ -683,6 +690,9 @@ void IPlugProcessor::ZeroScratchBuffers()
 
 void IPlugProcessor::SetBlockSize(int blockSize)
 {
+  if (blockSize < 0 || static_cast<size_t>(blockSize) > static_cast<size_t>(std::numeric_limits<int>::max()) / sizeof(PLUG_SAMPLE_DST))
+    return;
+
   if (blockSize != mBlockSize)
   {
     int i, nIn = MaxNChannels(ERoute::kInput), nOut = MaxNChannels(ERoute::kOutput);
@@ -691,7 +701,10 @@ void IPlugProcessor::SetBlockSize(int blockSize)
     {
       IChannelData<>* pInChannel = mChannelData[ERoute::kInput].Get(i);
       pInChannel->mScratchBuf.Resize(blockSize);
-      memset(pInChannel->mScratchBuf.Get(), 0, blockSize * sizeof(PLUG_SAMPLE_DST));
+      if (pInChannel->mScratchBuf.GetSize() != blockSize)
+        return;
+      if (blockSize > 0 && pInChannel->mScratchBuf.Get())
+        memset(pInChannel->mScratchBuf.Get(), 0, static_cast<size_t>(blockSize) * sizeof(PLUG_SAMPLE_DST));
 
       // an unconnected channel uses the scratch buffer, which may have moved
       if (!pInChannel->mConnected)
@@ -702,7 +715,10 @@ void IPlugProcessor::SetBlockSize(int blockSize)
     {
       IChannelData<>* pOutChannel = mChannelData[ERoute::kOutput].Get(i);
       pOutChannel->mScratchBuf.Resize(blockSize);
-      memset(pOutChannel->mScratchBuf.Get(), 0, blockSize * sizeof(PLUG_SAMPLE_DST));
+      if (pOutChannel->mScratchBuf.GetSize() != blockSize)
+        return;
+      if (blockSize > 0 && pOutChannel->mScratchBuf.Get())
+        memset(pOutChannel->mScratchBuf.Get(), 0, static_cast<size_t>(blockSize) * sizeof(PLUG_SAMPLE_DST));
 
       // an unconnected channel uses the scratch buffer, which may have moved
       if (!pOutChannel->mConnected)

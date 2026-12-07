@@ -173,6 +173,7 @@ public:
 
   Steinberg::Vst::IComponentHandler* GetComponentHandler() { return componentHandler; }
   ViewType* GetView() { return mView; }
+  void ClearView(ViewType* pView) { if (mView == pView) mView = nullptr; }
   
 #if defined OS_LINUX
   bool EnsureLinuxIdleTimer(Steinberg::FUnknown* context);

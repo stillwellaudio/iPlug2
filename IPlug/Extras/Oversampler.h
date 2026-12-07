@@ -111,12 +111,18 @@ public:
     int numBufSamples = 1;
     
     if (mBlockProcessing)
+    {
+      blockSize = std::max(1, blockSize);
       numBufSamples = blockSize;
+    }
     else
     {
       numBufSamples = 1;
       blockSize = 1;
     }
+
+    mBlockSize = blockSize;
+    mWritePos = 0;
     
     const int numDownBufSamples = numBufSamples * mNOutChannels;
     numBufSamples *= mNInChannels;
@@ -179,6 +185,9 @@ public:
   {
     assert(nInChans <= mNInChannels);
     assert(nOutChans <= mNOutChannels);
+    if (!inputs || !outputs || nFrames <= 0 || nFrames > mBlockSize ||
+        nInChans < 0 || nInChans > mNInChannels || nOutChans < 0 || nOutChans > mNOutChannels)
+      return;
     
     if (mRate != mPrevRate)
     {
@@ -409,9 +418,10 @@ public:
     if (factor != mFactor)
     {
       mFactor = factor;
-      mRate = std::pow(2, (int) factor);
+      mRate = static_cast<int>(std::pow(2, (int) factor));
+      mWritePos = 0;
       
-      Reset();
+      Reset(mBlockSize);
     }
   }
   
@@ -438,6 +448,7 @@ private:
   int mPrevRate = 0;
   int mRate = 1;
   int mWritePos = 0;
+  int mBlockSize = DEFAULT_BLOCK_SIZE;
   T mDownSamplerOutput = 0.;
   bool mBlockProcessing; // false
   int mNInChannels; // 1

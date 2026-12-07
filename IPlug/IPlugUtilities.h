@@ -156,15 +156,38 @@ void CastCopy(DEST* pDest, SRC* pSrc, int n)
   }
 }
 
+/** Converts a C string to lowercase with destination size bound
+ * @param cDest Destination buffer for the lowercase string
+ * @param cSrc Source string to convert
+ * @param destSize Capacity of cDest in bytes (including NUL terminator) */
+static void ToLower(char* cDest, const char* cSrc, size_t destSize)
+{
+  if (!cDest || destSize == 0)
+    return;
+  if (!cSrc)
+  {
+    cDest[0] = '\0';
+    return;
+  }
+  size_t i = 0;
+  for (; i + 1 < destSize && cSrc[i] != '\0'; ++i)
+  {
+    cDest[i] = static_cast<char>(tolower(static_cast<unsigned char>(cSrc[i])));
+  }
+  cDest[i] = '\0';
+}
+
 /** Converts a C string to lowercase
  * @param cDest Destination buffer for the lowercase string (must be pre-allocated)
  * @param cSrc Source string to convert */
 static void ToLower(char* cDest, const char* cSrc)
 {
-  int i, n = (int) strlen(cSrc);
-  for (i = 0; i < n; ++i)
+  if (!cDest || !cSrc)
+    return;
+  size_t i = 0;
+  for (; cSrc[i] != '\0'; ++i)
   {
-    cDest[i] = tolower(cSrc[i]);
+    cDest[i] = static_cast<char>(tolower(static_cast<unsigned char>(cSrc[i])));
   }
   cDest[i] = '\0';
 }
@@ -174,8 +197,11 @@ static void ToLower(char* cDest, const char* cSrc)
  * @return Identifier of the host (see ::EHost) */
 static EHost LookUpHost(const char* inHost)
 {
+  if (!inHost)
+    return kHostUnknown;
+
   char host[256];
-  ToLower(host, inHost);
+  ToLower(host, inHost, sizeof(host));
 
   // C4 is version >= 8.2
   if (strstr(host, "reaper"))               return kHostReaper;
@@ -302,8 +328,8 @@ static void MidiNoteName(double midiPitch, WDL_String& noteName, bool cents = fa
   static const char noteNames[12][3] = {"C ","C#","D ","D#","E ","F ","F#","G ","G#","A ","A#","B "};
   
   int midiPitchR = (int) std::round(midiPitch);
-  int pitchClass = midiPitchR % 12;
-  int octave = (midiPitchR / 12) - (middleCisC4? 1 : 2);
+  int pitchClass = ((midiPitchR % 12) + 12) % 12;
+  int octave = ((midiPitchR - pitchClass) / 12) - (middleCisC4? 1 : 2);
   
   if (cents)
   {

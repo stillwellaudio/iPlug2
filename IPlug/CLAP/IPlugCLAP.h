@@ -259,6 +259,8 @@ private:
   
   IPlugQueue<ParamToHost> mParamValuesToHost {PARAM_TRANSFER_SIZE};
   IMidiQueueBase<SysExData> mSysExToHost;
+  static constexpr size_t kMaxSysExOutPerBlock = 16;
+  SysExData mSysExOutBlock[kMaxSysExOutPerBlock];
   IMidiQueue mMidiToHost;
   WDL_TypedBuf<float *> mAudioIO32;
   WDL_TypedBuf<double *> mAudioIO64;

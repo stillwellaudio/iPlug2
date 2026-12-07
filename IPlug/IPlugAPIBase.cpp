@@ -69,18 +69,45 @@ void IPlugAPIBase::CreateTimer()
   mTimer = std::unique_ptr<Timer>(Timer::Create([this](Timer&) { OnTimer(); }, IDLE_TIMER_RATE));
 }
 
+namespace {
+thread_local int sCompareStateIncomingSize = -1;
+}
+
+bool IPlugAPIBase::CompareStateBounded(const uint8_t* pIncomingState, int startPos, int incomingSize) const
+{
+  if (!pIncomingState || startPos < 0 || incomingSize < startPos)
+    return false;
+  const int prev = sCompareStateIncomingSize;
+  sCompareStateIncomingSize = incomingSize;
+  const bool result = CompareState(pIncomingState, startPos);
+  sCompareStateIncomingSize = prev;
+  return result;
+}
+
 bool IPlugAPIBase::CompareState(const uint8_t* pIncomingState, int startPos) const
 {
+  if (!pIncomingState || startPos < 0)
+    return false;
+
+  const size_t requiredBytes = static_cast<size_t>(NParams()) * sizeof(double);
+  if (sCompareStateIncomingSize >= 0 &&
+      (sCompareStateIncomingSize < startPos ||
+       static_cast<size_t>(sCompareStateIncomingSize - startPos) < requiredBytes))
+    return false;
+
   bool isEqual = true;
   
-  const double* data = (const double*) (pIncomingState + startPos);
+  const uint8_t* pData = pIncomingState + startPos;
   
   // dirty hack here because protools treats param values as 32 bit int and in IPlug they are 64bit float
   // if we memcmp() the incoming state with the current they may have tiny differences due to the quantization
   for (int i = 0; i < NParams(); i++)
   {
+    double incomingVal = 0.0;
+    memcpy(&incomingVal, pData, sizeof(double));
+    pData += sizeof(double);
     float v = (float) GetParam(i)->Value();
-    float vi = (float) *(data++);
+    float vi = (float) incomingVal;
     
     isEqual &= (std::fabs(v - vi) < 0.00001);
   }

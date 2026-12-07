@@ -161,7 +161,7 @@ bool IPlugVST3Controller::EditorResize(int viewWidth, int viewHeight)
 {
   if (HasUI())
   {
-    if (viewWidth != GetEditorWidth() || viewHeight != GetEditorHeight())
+    if (mView && (viewWidth != GetEditorWidth() || viewHeight != GetEditorHeight()))
       mView->Resize(viewWidth, viewHeight);
  
     SetEditorSize(viewWidth, viewHeight);

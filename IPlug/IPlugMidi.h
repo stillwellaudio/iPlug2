@@ -517,6 +517,8 @@ struct IMidiMsg
       "PolyModeOn"
     };
     
+    if (idx < 0 || idx >= 128)
+      return "";
     return ccNameStrs[idx];
   }
 
@@ -566,8 +568,10 @@ struct ISysEx
   char* SysExStr(char* str, int maxLen, const uint8_t* pData, int size)
   {
     assert(str != NULL && maxLen >= 3);
-    
-    if (!pData || !size) {
+    if (!str || maxLen <= 0)
+      return str;
+
+    if (!pData || size <= 0 || maxLen < 3) {
       *str = '\0';
       return str;
     }

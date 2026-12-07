@@ -25,6 +25,8 @@
 #include "ptrlist.h"
 #include "mutex.h"
 
+#include <memory>
+#include <mutex>
 #include "IPlugPlatform.h"
 
 #if defined OS_MAC || defined OS_IOS
@@ -67,8 +69,18 @@ public:
   static void TimerProc(CFRunLoopTimerRef timer, void *info);
   
 private:
-  CFRunLoopTimerRef mOSTimer;
-  ITimerFunction mTimerFunc;
+  struct State
+  {
+    std::recursive_mutex mutex;
+    Timer_impl* owner = nullptr;
+    ITimerFunction func;
+    bool active = true;
+  };
+  static const void* RetainState(const void* info);
+  static void ReleaseState(const void* info);
+
+  std::shared_ptr<State> mState;
+  CFRunLoopTimerRef mOSTimer = nullptr;
   uint32_t mIntervalMs;
 };
 #elif defined OS_WIN

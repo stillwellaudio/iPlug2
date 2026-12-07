@@ -24,20 +24,34 @@ Timer* Timer::Create(ITimerFunction func, uint32_t intervalMs)
   return new Timer_impl(func, intervalMs);
 }
 
+const void* Timer_impl::RetainState(const void* info)
+{
+  auto* holder = static_cast<const std::shared_ptr<State>*>(info);
+  return new std::shared_ptr<State>(*holder);
+}
+
+void Timer_impl::ReleaseState(const void* info)
+{
+  delete static_cast<const std::shared_ptr<State>*>(info);
+}
+
 Timer_impl::Timer_impl(ITimerFunction func, uint32_t intervalMs)
-: mTimerFunc(func)
+: mState(std::make_shared<State>())
 , mIntervalMs(intervalMs)
 {
+  mState->owner = this;
+  mState->func = std::move(func);
   CFRunLoopTimerContext context;
   context.version = 0;
-  context.info = this;
-  context.retain = nullptr;
-  context.release = nullptr;
+  context.info = &mState;
+  context.retain = RetainState;
+  context.release = ReleaseState;
   context.copyDescription = nullptr;
   CFTimeInterval interval = intervalMs / 1000.0;
   CFRunLoopRef runLoop = CFRunLoopGetMain();
   mOSTimer = CFRunLoopTimerCreate(kCFAllocatorDefault, CFAbsoluteTimeGetCurrent(), interval, 0, 0, TimerProc, &context);
-  CFRunLoopAddTimer(runLoop, mOSTimer, kCFRunLoopCommonModes);
+  if (mOSTimer)
+    CFRunLoopAddTimer(runLoop, mOSTimer, kCFRunLoopCommonModes);
 }
 
 Timer_impl::~Timer_impl()
@@ -47,18 +61,36 @@ Timer_impl::~Timer_impl()
 
 void Timer_impl::Stop()
 {
-  if (mOSTimer)
+  CFRunLoopTimerRef timerToRelease = nullptr;
+  if (mState)
   {
-    CFRunLoopTimerInvalidate(mOSTimer);
-    CFRelease(mOSTimer);
+    std::lock_guard<std::recursive_mutex> lock(mState->mutex);
+    mState->active = false;
+    mState->owner = nullptr;
+    mState->func = nullptr;
+    timerToRelease = mOSTimer;
     mOSTimer = nullptr;
+  }
+  if (timerToRelease)
+  {
+    CFRunLoopTimerInvalidate(timerToRelease);
+    CFRelease(timerToRelease);
   }
 }
 
 void Timer_impl::TimerProc(CFRunLoopTimerRef timer, void *info)
 {
-  Timer_impl* itimer = (Timer_impl*) info;
-  itimer->mTimerFunc(*itimer);
+  (void) timer;
+  auto* holder = static_cast<std::shared_ptr<State>*>(info);
+  if (!holder || !*holder)
+    return;
+  std::shared_ptr<State> state = *holder;
+  std::lock_guard<std::recursive_mutex> lock(state->mutex);
+  if (state->active && state->owner && state->func)
+  {
+    ITimerFunction func = state->func;
+    func(*state->owner);
+  }
 }
 
 #elif defined OS_WIN

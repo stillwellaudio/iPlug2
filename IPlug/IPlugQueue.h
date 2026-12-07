@@ -47,7 +47,11 @@ public:
    * @param size The new queue capacity (number of elements) */
   void Resize(int size)
   {
+    if (size < 0 || size >= std::numeric_limits<int>::max())
+      return;
     mData.Resize(size + 1);
+    mWriteIndex.store(0, std::memory_order_relaxed);
+    mReadIndex.store(0, std::memory_order_relaxed);
   }
 
   /** Adds an item to the queue
@@ -56,6 +60,8 @@ public:
    * @return false if the queue is full */
   bool Push(const T& item)
   {
+    if (mData.GetSize() < 2)
+      return false;
     const auto currentWriteIndex = mWriteIndex.load(std::memory_order_relaxed);
     const auto nextWriteIndex = Increment(currentWriteIndex);
     if(nextWriteIndex != mReadIndex.load(std::memory_order_acquire))
@@ -73,6 +79,8 @@ public:
    * @return false if the queue is empty */
   bool Pop(T& item)
   {
+    if (mData.GetSize() < 2)
+      return false;
     const auto currentReadIndex = mReadIndex.load(std::memory_order_relaxed);
     if(currentReadIndex == mWriteIndex.load(std::memory_order_acquire))
     {
@@ -90,6 +98,8 @@ public:
   template <typename... Args>
   bool PushFromArgs(Args ...args)
   {
+    if (mData.GetSize() < 2)
+      return false;
     const auto currentWriteIndex = mWriteIndex.load(std::memory_order_relaxed);
     const auto nextWriteIndex = Increment(currentWriteIndex);
     if(nextWriteIndex != mReadIndex.load(std::memory_order_acquire))
@@ -105,6 +115,8 @@ public:
    * @return The number of elements available to pop */
   size_t ElementsAvailable() const
   {
+    if (mData.GetSize() < 2)
+      return 0;
     size_t write = mWriteIndex.load(std::memory_order_acquire);
     size_t read = mReadIndex.load(std::memory_order_relaxed);
 

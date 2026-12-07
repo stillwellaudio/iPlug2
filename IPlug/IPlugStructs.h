@@ -47,14 +47,21 @@ struct SysExData
 {
   SysExData(int offset = 0, int size = 0, const void* pData = 0)
   : mOffset(offset)
-  , mSize(size)
+  , mSize(0)
   {
-    assert(size < MAX_SYSEX_SIZE);
-    
-    if (pData)
-      memcpy(mData, pData, size);
+    assert(size >= 0 && size <= MAX_SYSEX_SIZE);
+
+    if (pData && size > 0 && size <= MAX_SYSEX_SIZE)
+    {
+      mSize = size;
+      memcpy(mData, pData, static_cast<size_t>(size));
+      if (size < MAX_SYSEX_SIZE)
+        memset(mData + size, 0, static_cast<size_t>(MAX_SYSEX_SIZE - size));
+    }
     else
+    {
       memset(mData, 0, MAX_SYSEX_SIZE);
+    }
   }
   
   int mOffset;
@@ -241,10 +248,12 @@ public:
   inline int Resize(int newSize)
   {
     int n = mBytes.GetSize();
+    if (newSize < 0)
+      return n;
     mBytes.Resize(newSize);
-    if (newSize > n)
+    if (mBytes.GetSize() == newSize && newSize > n && mBytes.Get())
     {
-      memset(mBytes.Get() + n, 0, (newSize - n));
+      memset(mBytes.Get() + n, 0, static_cast<size_t>(newSize - n));
     }
     return n;
   }
@@ -324,7 +333,13 @@ public:
    * @return \c true if the streams are equal */
   inline bool IsEqual(IByteStream& otherStream) const
   {
-    return (otherStream.Size() == Size() && !memcmp(otherStream.mBytes, mBytes, Size()));
+    if (otherStream.Size() != Size())
+      return false;
+    if (Size() <= 0)
+      return true;
+    if (!mBytes || !otherStream.mBytes)
+      return mBytes == otherStream.mBytes;
+    return !memcmp(otherStream.mBytes, mBytes, static_cast<size_t>(Size()));
   }
   
   /** Gets a const ptr to the stream data
@@ -642,7 +657,11 @@ struct IKeyPress
     : VK(vk)
     , S(s), C(c), A(a)
   {
-    strcpy(utf8, _utf8);
+    if (_utf8)
+    {
+      strncpy(utf8, _utf8, sizeof(utf8) - 1);
+      utf8[sizeof(utf8) - 1] = '\0';
+    }
   }
 
   void DBGPrint() const { DBGMSG("VK: %i\n", VK); }

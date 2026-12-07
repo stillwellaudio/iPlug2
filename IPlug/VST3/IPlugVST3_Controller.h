@@ -126,6 +126,7 @@ public:
 
   Steinberg::Vst::IComponentHandler* GetComponentHandler() const { return componentHandler; }
   ViewType* GetView() const { return mView; }
+  void ClearView(ViewType* pView) { if (mView == pView) mView = nullptr; }
 
 private:
 #if defined OS_LINUX
