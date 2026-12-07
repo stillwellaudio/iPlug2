@@ -161,6 +161,7 @@ END_IPLUG_NAMESPACE
   float mScaleResizeStartDrawScale;
   IRECTList mDirtyRects;
   IColorPickerHandlerFunc mColorPickerFunc;
+  bool mOwnsColorPanelTarget;
   NSPanel* mTooltipPanel;
   NSTextField* mTooltipLabel;
   NSTimer* mTooltipShowTimer;
@@ -190,6 +191,7 @@ END_IPLUG_NAMESPACE
 - (void) viewDidChangeBackingProperties: (NSNotification*) pNotification;
 - (void) drawRect: (NSRect) bounds;
 - (void) render;
+- (void) detachGraphics;
 - (void) killTimer;
 - (void) onTimer: (NSTimer*) pTimer;
 - (void) viewDidChangeEffectiveAppearance;

@@ -47,6 +47,7 @@ NS_ASSUME_NONNULL_BEGIN
 - (void)dealloc;
 
 - (id)initWithIWebView:(iplug::IWebView*)webView;
+- (void)detach;
 
 - (void)userContentController:(WKUserContentController*)userContentController 
       didReceiveScriptMessage:(WKScriptMessage*)message;

@@ -77,6 +77,7 @@ private:
   IPLUG_WKSCRIPTMESSAGEHANDLER* _Nullable mScriptMessageHandler;
   IPLUG_WKWEBVIEW_DELEGATE* _Nullable mNavigationDelegate;
   IPLUG_WKWEBVIEW_UI_DELEGATE* _Nullable mUIDelegate;
+  std::shared_ptr<bool> mAlive = std::make_shared<bool>(true);
 };
 
 END_IPLUG_NAMESPACE
@@ -159,7 +160,6 @@ void* IWebViewImpl::OpenWebView(void* pParent, float x, float y, float w, float 
   WKUserContentController* controller = [[WKUserContentController alloc] init];
   webConfig.userContentController = controller;
 
-  [webConfig setValue:@YES forKey:@"allowUniversalAccessFromFileURLs"];
   auto* scriptMessageHandler = [[IPLUG_WKSCRIPTMESSAGEHANDLER alloc] initWithIWebView: mIWebView];
   [controller addScriptMessageHandler: scriptMessageHandler name:@"callback"];
 
@@ -251,12 +251,23 @@ void* IWebViewImpl::OpenWebView(void* pParent, float x, float y, float w, float 
 
 void IWebViewImpl::CloseWebView()
 {
-  [mWKWebView removeFromSuperview];
+  mAlive.reset();
+  [mScriptMessageHandler detach];
+  [mNavigationDelegate detach];
+  if (mWebConfig)
+    [mWebConfig.userContentController removeScriptMessageHandlerForName:@"callback"];
+  if (mWKWebView)
+  {
+    [mWKWebView setNavigationDelegate:nil];
+    [mWKWebView setUIDelegate:nil];
+    [mWKWebView removeFromSuperview];
+  }
   
   mWebConfig = nil;
   mWKWebView = nil;
   mScriptMessageHandler = nil;
   mNavigationDelegate = nil;
+  mUIDelegate = nil;
 }
 
 void IWebViewImpl::HideWebView(bool hide)
@@ -353,14 +364,17 @@ void IWebViewImpl::ReloadPageContent()
 
 void IWebViewImpl::EvaluateJavaScript(const char* scriptStr, IWebView::completionHandlerFunc func)
 {
-  if (mWKWebView && ![mWKWebView isLoading])
+  if (mWKWebView && ![mWKWebView isLoading] && scriptStr)
   {
+    std::weak_ptr<bool> weakAlive = mAlive;
     [mWKWebView evaluateJavaScript:[NSString stringWithUTF8String:scriptStr] completionHandler:^(NSString *result, NSError *error) {
+      if (weakAlive.expired())
+        return;
       if (error != nil)
         NSLog(@"Error %@",error);
       else if(func)
       {
-        func([result UTF8String]);
+        func(result ? [result UTF8String] : "");
       }
     }];
   }
@@ -391,12 +405,23 @@ void IWebViewImpl::SetWebViewBounds(float x, float y, float w, float h, float sc
 
 void IWebViewImpl::GetLocalDownloadPathForFile(const char* fileName, WDL_String& localPath)
 {
-  NSURL* url = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:[[NSUUID UUID] UUIDString] isDirectory:YES];
+  localPath.Set("");
+  if (!fileName || !fileName[0])
+    return;
+
+  NSString* rawName = [NSString stringWithUTF8String:fileName];
+  if (!rawName)
+    return;
+  NSString* sanitized = [[rawName stringByReplacingOccurrencesOfString:@"\\" withString:@"/"] lastPathComponent];
+  if (!sanitized || [sanitized length] == 0 || [sanitized isEqualToString:@"."] || [sanitized isEqualToString:@".."] || [sanitized isEqualToString:@"/"])
+    return;
+
+  NSURL* dirURL = [[NSURL fileURLWithPath:NSTemporaryDirectory()] URLByAppendingPathComponent:[[NSUUID UUID] UUIDString] isDirectory:YES];
   NSError *error = nil;
   @try {
-    [[NSFileManager defaultManager] createDirectoryAtURL:url withIntermediateDirectories:YES attributes:nil error:&error];
-    url = [url URLByAppendingPathComponent:[NSString stringWithUTF8String:fileName]];
-    localPath.Set([[url absoluteString] UTF8String]);
+    [[NSFileManager defaultManager] createDirectoryAtURL:dirURL withIntermediateDirectories:YES attributes:nil error:&error];
+    NSURL* fileURL = [dirURL URLByAppendingPathComponent:sanitized isDirectory:NO];
+    localPath.Set([[fileURL path] UTF8String]);
   } @catch (NSException *exception)
   {
     NSLog(@"Error %@",error);

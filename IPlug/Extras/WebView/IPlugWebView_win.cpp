@@ -77,7 +77,8 @@ private:
   }
 
   IWebView* mIWebView;
-  bool mOpaque;
+  bool mOpaque = true;
+  std::shared_ptr<bool> mAlive = std::make_shared<bool>(true);
   HWND mParentWnd = NULL;
   wil::com_ptr<ICoreWebView2Controller> mWebViewCtrlr;
   wil::com_ptr<ICoreWebView2> mCoreWebView;
@@ -125,16 +126,25 @@ void* IWebViewImpl::OpenWebView(void* pParent, float,float,float,float,float)
   // options->put_Language(m_language.c_str());
   options->put_IsCustomCrashReportingEnabled(FALSE);
 
+  mAlive = std::make_shared<bool>(true);
+  std::weak_ptr<bool> weakAlive = mAlive;
+
   CreateCoreWebView2EnvironmentWithOptions(
     nullptr, cachePathWide.data(), options.Get(),
-    Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>([&](
+    Callback<ICoreWebView2CreateCoreWebView2EnvironmentCompletedHandler>([this, weakAlive](
                                                                            HRESULT result,
                                                                            ICoreWebView2Environment* env) -> HRESULT {
+      if (weakAlive.expired() || FAILED(result) || !env)
+        return S_OK;
+
       mWebViewEnvironment = env;
 
       mWebViewEnvironment->CreateCoreWebView2Controller(
         mParentWnd,
-          Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>([&](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+          Callback<ICoreWebView2CreateCoreWebView2ControllerCompletedHandler>([this, weakAlive](HRESULT result, ICoreWebView2Controller* controller) -> HRESULT {
+            if (weakAlive.expired() || FAILED(result))
+              return S_OK;
+
             if (controller != nullptr)
             {
               mWebViewCtrlr = controller;
@@ -150,13 +160,15 @@ void* IWebViewImpl::OpenWebView(void* pParent, float,float,float,float,float)
 
             const auto enableDevTools = mIWebView->GetEnableDevTools();
 
-            ICoreWebView2Settings* Settings;
-            mCoreWebView->get_Settings(&Settings);
-            Settings->put_IsScriptEnabled(TRUE);
-            Settings->put_AreDefaultScriptDialogsEnabled(TRUE);
-            Settings->put_IsWebMessageEnabled(TRUE);
-            Settings->put_AreDefaultContextMenusEnabled(enableDevTools);
-            Settings->put_AreDevToolsEnabled(enableDevTools);
+            wil::com_ptr<ICoreWebView2Settings> Settings;
+            if (SUCCEEDED(mCoreWebView->get_Settings(&Settings)) && Settings)
+            {
+              Settings->put_IsScriptEnabled(TRUE);
+              Settings->put_AreDefaultScriptDialogsEnabled(TRUE);
+              Settings->put_IsWebMessageEnabled(TRUE);
+              Settings->put_AreDefaultContextMenusEnabled(enableDevTools);
+              Settings->put_AreDevToolsEnabled(enableDevTools);
+            }
 
             // this script adds a function IPlugSendMsg that is used to communicate from the WebView to the C++ side
             mCoreWebView->AddScriptToExecuteOnDocumentCreated(
@@ -238,11 +250,24 @@ void* IWebViewImpl::OpenWebView(void* pParent, float,float,float,float,float)
                   {
                     wil::unique_cotaskmem_string uri;
 
-                    args2->get_Uri(&uri);
-
-                    if (ShellExecuteW(mParentWnd, L"open", uri.get(), 0, 0, SW_SHOWNORMAL) > HINSTANCE(32))
+                    if (SUCCEEDED(args2->get_Uri(&uri)) && uri.get())
                     {
-                      args->put_Handled(true);
+                      const wchar_t* uriStr = uri.get();
+                      const bool isHttp = (_wcsnicmp(uriStr, L"http://", 7) == 0) ||
+                                          (_wcsnicmp(uriStr, L"https://", 8) == 0);
+                      WDL_String uriUTF8;
+                      UTF16ToUTF8(uriUTF8, uriStr);
+                      if (isHttp && mIWebView->OnCanNavigateToURL(uriUTF8.Get()))
+                      {
+                        if (ShellExecuteW(mParentWnd, L"open", uriStr, 0, 0, SW_SHOWNORMAL) > HINSTANCE(32))
+                        {
+                          args->put_Handled(true);
+                        }
+                      }
+                      else
+                      {
+                        args->put_Handled(true);
+                      }
                     }
                   }
                 }
@@ -371,6 +396,7 @@ void* IWebViewImpl::OpenWebView(void* pParent, float,float,float,float,float)
 
 void IWebViewImpl::CloseWebView()
 {
+  mAlive.reset();
   if (mWebViewCtrlr.get() != nullptr)
   {
     mWebViewCtrlr->Close();
@@ -465,10 +491,11 @@ void IWebViewImpl::EvaluateJavaScript(const char* scriptStr, IWebView::completio
     std::vector<WCHAR> scriptWide(bufSize);
     UTF8ToUTF16(scriptWide.data(), scriptStr, bufSize);
 
+    std::weak_ptr<bool> weakAlive = mAlive;
     mCoreWebView->ExecuteScript(
-      scriptWide.data(), Callback<ICoreWebView2ExecuteScriptCompletedHandler>([func](HRESULT errorCode,
+      scriptWide.data(), Callback<ICoreWebView2ExecuteScriptCompletedHandler>([func, weakAlive](HRESULT errorCode,
                                                                               LPCWSTR resultObjectAsJson) -> HRESULT {
-                    if (func && resultObjectAsJson)
+                    if (!weakAlive.expired() && func && resultObjectAsJson)
                     {
                       WDL_String str;
                       UTF16ToUTF8(str, resultObjectAsJson);
@@ -502,7 +529,21 @@ void IWebViewImpl::SetWebViewBounds(float x, float y, float w, float h, float sc
 void IWebViewImpl::GetLocalDownloadPathForFile(const char* fileName, WDL_String& downloadPath)
 {
   DesktopPath(downloadPath);
-  downloadPath.Append(fileName);
+  if (!fileName || !fileName[0])
+    return;
+
+  const char* base = fileName;
+  for (const char* p = fileName; *p; ++p)
+  {
+    if (*p == '/' || *p == '\\')
+      base = p + 1;
+  }
+  if (!base[0] || strcmp(base, ".") == 0 || strcmp(base, "..") == 0)
+    return;
+
+  if (downloadPath.GetLength() > 0 && downloadPath.Get()[downloadPath.GetLength() - 1] != '\\')
+    downloadPath.Append("\\");
+  downloadPath.Append(base);
 }
 
 #include "IPlugWebView.cpp"

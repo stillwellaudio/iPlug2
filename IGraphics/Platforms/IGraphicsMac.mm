@@ -94,6 +94,7 @@ void* IGraphicsMac::OpenWindow(void* pParent)
 {
   TRACE
   CloseWindow();
+  mAlive = std::make_shared<bool>(true);
   IGRAPHICS_VIEW* pView = [[IGRAPHICS_VIEW alloc] initWithIGraphics: this];
   mView = (void*) pView;
 
@@ -146,10 +147,22 @@ void IGraphicsMac::HidePlatformView(void* pView, bool hide)
 
 void IGraphicsMac::CloseWindow()
 {
+  mAlive.reset();
+
   if (mView)
-  {    
+  {
     IGRAPHICS_VIEW* pView = (IGRAPHICS_VIEW*) mView;
-      
+
+    // Destroy renderer resources while the view and GL/EGL context are still valid.
+    OnViewDestroyed();
+
+    [pView detachGraphics];
+    [pView removeAllToolTips];
+#ifdef IGRAPHICS_ACCESSKIT
+    pView->mAccessibility = nullptr;
+    mAccessibility = nullptr;
+#endif
+
 #if defined IGRAPHICS_GL2 || defined IGRAPHICS_GL3
     [[pView pixelFormat] release];
     [[pView openGLContext] release];
@@ -160,18 +173,9 @@ void IGraphicsMac::CloseWindow()
     eglTerminate([pView getEGLDisplay]);
 #endif
 
-    [pView removeAllToolTips];
-    [pView resetTooltipState];
-    [pView killTimer];
-#ifdef IGRAPHICS_ACCESSKIT
-    pView->mAccessibility = nullptr;
-    mAccessibility = nullptr;
-#endif
+    mView = nullptr;
     [pView removeFromSuperview];
     [pView release];
-      
-    mView = nullptr;
-    OnViewDestroyed();
   }
 }
 
@@ -529,12 +533,21 @@ void IGraphicsMac::PromptForFile(WDL_String& fileName, WDL_String& path, EFileAc
   
   if (completionHandler)
   {
-    NSWindow* pWindow = [(IGRAPHICS_VIEW*) mView window];
+    NSWindow* pWindow = mView ? [(IGRAPHICS_VIEW*) mView window] : nil;
 
-    [(NSSavePanel*) pPanel beginSheetModalForWindow:pWindow completionHandler:^(NSModalResponse response) {
+    if (pWindow)
+    {
+      [(NSSavePanel*) pPanel beginSheetModalForWindow:pWindow completionHandler:^(NSModalResponse response) {
+        WDL_String fileNameAsync, pathAsync;
+        doHandleResponse(pPanel, response, fileNameAsync, pathAsync, completionHandler);
+      }];
+    }
+    else
+    {
+      NSModalResponse response = [(NSSavePanel*) pPanel runModal];
       WDL_String fileNameAsync, pathAsync;
       doHandleResponse(pPanel, response, fileNameAsync, pathAsync, completionHandler);
-    }];
+    }
   }
   else
   {
@@ -588,12 +601,21 @@ void IGraphicsMac::PromptForDirectory(WDL_String& dir, IFileDialogCompletionHand
 
   if (completionHandler)
   {
-    NSWindow* pWindow = [(IGRAPHICS_VIEW*) mView window];
+    NSWindow* pWindow = mView ? [(IGRAPHICS_VIEW*) mView window] : nil;
 
-    [panelOpen beginSheetModalForWindow:pWindow completionHandler:^(NSModalResponse response) {
+    if (pWindow)
+    {
+      [panelOpen beginSheetModalForWindow:pWindow completionHandler:^(NSModalResponse response) {
+        WDL_String pathAsync;
+        doHandleResponse(panelOpen, response, pathAsync, completionHandler);
+      }];
+    }
+    else
+    {
+      NSModalResponse response = [panelOpen runModal];
       WDL_String pathAsync;
       doHandleResponse(panelOpen, response, pathAsync, completionHandler);
-    }];
+    }
   }
   else
   {
@@ -613,19 +635,25 @@ bool IGraphicsMac::PromptForColor(IColor& color, const char* str, IColorPickerHa
 IPopupMenu* IGraphicsMac::CreatePlatformPopupMenu(IPopupMenu& menu, const IRECT bounds, bool& isAsync)
 {
   isAsync = true;
-  
-  dispatch_async(dispatch_get_main_queue(), ^{
-    IPopupMenu* pReturnMenu = nullptr;
+  std::weak_ptr<bool> weakAlive = mAlive;
+  IPopupMenu* pMenu = &menu;
 
-    if (mView)
-    {
-      NSRect areaRect = ToNSRect(this, bounds);
-      pReturnMenu = [(IGRAPHICS_VIEW*) mView createPopupMenu: menu: areaRect];
-    }
+  dispatch_async(dispatch_get_main_queue(), ^{
+    if (weakAlive.expired() || !mView)
+      return;
+
+    NSRect areaRect = ToNSRect(this, bounds);
+    IPopupMenu* pReturnMenu = [(IGRAPHICS_VIEW*) mView createPopupMenu: *pMenu: areaRect];
+
+    if (weakAlive.expired())
+      return;
 
     if (pReturnMenu && pReturnMenu->GetFunction())
       pReturnMenu->ExecFunction();
-    
+
+    if (weakAlive.expired())
+      return;
+
     this->SetControlValueAfterPopupMenu(pReturnMenu);
   });
 
@@ -651,19 +679,31 @@ ECursor IGraphicsMac::SetMouseCursor(ECursor cursorType)
 
 bool IGraphicsMac::OpenURL(const char* url, const char* msgWindowTitle, const char* confirmMsg, const char* errMsgOnFailure)
 {
-  #pragma REMINDER("Warning and error messages for OpenURL not implemented")
-  NSURL* pNSURL = nullptr;
-  if (strstr(url, "http"))
-    pNSURL = [NSURL URLWithString:[NSString stringWithUTF8String:url]];
-  else
-    pNSURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:url]];
+  if (!url)
+    return false;
+
+  if (strncasecmp(url, "http://", 7) != 0 &&
+      strncasecmp(url, "https://", 8) != 0 &&
+      strncasecmp(url, "mailto:", 7) != 0)
+    return false;
+
+  if (CStringHasContents(confirmMsg))
+  {
+    if (ShowMessageBox(confirmMsg, msgWindowTitle ? msgWindowTitle : "", kMB_YESNO, nullptr) != kYES)
+      return false;
+  }
+
+  NSString* pURLStr = [NSString stringWithUTF8String:url];
+  NSURL* pNSURL = pURLStr ? [NSURL URLWithString:pURLStr] : nil;
 
   if (pNSURL)
   {
     bool ok = ([[NSWorkspace sharedWorkspace] openURL:pNSURL]);
+    if (!ok && CStringHasContents(errMsgOnFailure))
+      ShowMessageBox(errMsgOnFailure, msgWindowTitle ? msgWindowTitle : "", kMB_OK, nullptr);
     return ok;
   }
-  return true;
+  return false;
 }
 
 void* IGraphicsMac::GetWindow()
@@ -696,27 +736,53 @@ bool IGraphicsMac::GetTextFromClipboard(WDL_String& str)
 
 bool IGraphicsMac::SetTextInClipboard(const char* str)
 {
+  if (!str)
+    return false;
+
   NSString* pTextForClipboard = [NSString stringWithUTF8String:str];
+  if (!pTextForClipboard)
+    return false;
+
   [[NSPasteboard generalPasteboard] clearContents];
   return [[NSPasteboard generalPasteboard] setString:pTextForClipboard forType:NSStringPboardType];
 }
 
 bool IGraphicsMac::SetFilePathInClipboard(const char* path)
 {
+  if (!path)
+    return false;
+
+  NSString* pPathStr = [NSString stringWithUTF8String:path];
+  if (!pPathStr)
+    return false;
+
   NSPasteboard* pPasteboard = [NSPasteboard generalPasteboard];
   [pPasteboard clearContents]; // clear pasteboard to take ownership
-  NSURL* pFileURL = [NSURL fileURLWithPath: [NSString stringWithUTF8String:path]];
+  NSURL* pFileURL = [NSURL fileURLWithPath: pPathStr];
+  if (!pFileURL)
+    return false;
+
   BOOL success = [pPasteboard writeObjects: [NSArray arrayWithObject:pFileURL]];
   return (bool)success;
 }
 
 bool IGraphicsMac::InitiateExternalFileDragDrop(const char* path, const IRECT& iconBounds)
 {
-  NSPasteboardItem* pasteboardItem = [[NSPasteboardItem alloc] init];
-  NSURL* fileURL = [NSURL fileURLWithPath: [NSString stringWithUTF8String:path]];
+  if (!mView || !path)
+    return false;
+
+  NSString* pPathStr = [NSString stringWithUTF8String:path];
+  if (!pPathStr)
+    return false;
+
+  NSPasteboardItem* pasteboardItem = [[[NSPasteboardItem alloc] init] autorelease];
+  NSURL* fileURL = [NSURL fileURLWithPath: pPathStr];
+  if (!fileURL || !fileURL.absoluteString)
+    return false;
+
   [pasteboardItem setString:fileURL.absoluteString forType:NSPasteboardTypeFileURL];
   
-  NSDraggingItem* draggingItem = [[NSDraggingItem alloc] initWithPasteboardWriter:pasteboardItem];
+  NSDraggingItem* draggingItem = [[[NSDraggingItem alloc] initWithPasteboardWriter:pasteboardItem] autorelease];
   NSRect draggingFrame = ToNSRect(this, iconBounds);
   NSImage* iconImage = [[NSWorkspace sharedWorkspace] iconForFile:fileURL.path];
   [iconImage setSize:NSMakeSize(64, 64)];

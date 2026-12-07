@@ -70,15 +70,22 @@ using namespace iplug;
 
 - (WKWebView *)webView:(WKWebView *)webView createWebViewWithConfiguration:(WKWebViewConfiguration *)configuration forNavigationAction:(WKNavigationAction *)navigationAction windowFeatures:(WKWindowFeatures *)windowFeatures
 {
+  NSURL* url = [navigationAction.request URL];
+  NSString* scheme = url.scheme;
+  const BOOL isHttp = scheme && ([scheme caseInsensitiveCompare:@"http"] == NSOrderedSame ||
+                                 [scheme caseInsensitiveCompare:@"https"] == NSOrderedSame);
+  if (!isHttp)
+    return nil;
+
   // Open URLs in the browser
 #if defined OS_MAC
-  [[NSWorkspace sharedWorkspace] openURL:[navigationAction.request URL]];
+  [[NSWorkspace sharedWorkspace] openURL:url];
 #elif defined OS_IOS
   UIResponder* pResponder = (UIResponder*) webView;
   while(pResponder) {
     if ([pResponder respondsToSelector: @selector(openURL:)])
     {
-      [pResponder performSelector: @selector(openURL:) withObject: [navigationAction.request URL]];
+      [pResponder performSelector: @selector(openURL:) withObject: url];
     }
     
     pResponder = [pResponder nextResponder];

@@ -8,9 +8,12 @@
  ==============================================================================
 */
 
+#include <algorithm>
+#include <climits>
 #include <cstring>
 #include <cstdio>
 #include <cstdint>
+#include <strings.h>
 #include <string>
 #include <vector>
 
@@ -555,13 +558,23 @@ IFontDataPtr IGraphicsWeb::FileFont::GetFontData()
   if (!fp)
     return fontData;
   
-  fseek(fp,0,SEEK_END);
-  fontData = std::make_unique<IFontData>((int) ftell(fp));
+  fseek(fp, 0, SEEK_END);
+  const long fileLen = ftell(fp);
+  if (fileLen <= 0 || fileLen > INT_MAX)
+  {
+    fclose(fp);
+    return fontData;
+  }
+
+  fontData = std::make_unique<IFontData>(static_cast<int>(fileLen));
   
   if (!fontData->GetSize())
+  {
+    fclose(fp);
     return fontData;
+  }
   
-  fseek(fp,0,SEEK_SET);
+  fseek(fp, 0, SEEK_SET);
   size_t readSize = fread(fontData->Get(), 1, fontData->GetSize(), fp);
   fclose(fp);
   
@@ -823,10 +836,22 @@ EM_BOOL touch_callback(int eventType, const EmscriptenTouchEvent* pEvent, void* 
 static EM_BOOL complete_text_entry(int eventType, const EmscriptenFocusEvent* focusEvent, void* pUserData)
 {
   IGraphicsWeb* pGraphics = (IGraphicsWeb*) pUserData;
-  
-  val input = val::global("document").call<val>("getElementById", std::string("textEntry"));
+  if (!pGraphics)
+    return false;
+
+  emscripten_set_focusout_callback("textEntry", pGraphics, 1, nullptr);
+  emscripten_set_keydown_callback("textEntry", pGraphics, 1, nullptr);
+
+  val root = pGraphics->IsInShadowDOM() ? pGraphics->GetRootNode() : val::global("document");
+  val input = (!root.isUndefined() && !root.isNull()) ? root.call<val>("getElementById", std::string("textEntry")) : val::null();
+  if (input.isUndefined() || input.isNull())
+    return false;
+
   std::string str = input["value"].as<std::string>();
-  val::global("document")["body"].call<void>("removeChild", input);
+  val parent = input["parentNode"];
+  if (!parent.isUndefined() && !parent.isNull())
+    parent.call<void>("removeChild", input);
+
   pGraphics->SetControlValueAfterTextEdit(str.c_str());
   
   return true;
@@ -971,28 +996,40 @@ void IGraphicsWeb::RegisterCanvasEvents()
       var canvas = Module.canvas;
       if (!canvas) return;
 
+      if (canvas._iplugCleanup) {
+        canvas._iplugCleanup();
+        delete canvas._iplugCleanup;
+      }
+
       // Store reference for cleanup
       canvas._iplugGraphics = pGraphics;
 
-      canvas.addEventListener('mousedown', function(e) {
+      var onMouseDown = function(e) {
         Module._iGraphicsMouseCallback(pGraphics, 0, e.offsetX, e.offsetY, e.movementX, e.movementY, e.buttons, e.button, e.shiftKey, e.ctrlKey, e.altKey);
-      });
-      canvas.addEventListener('mouseup', function(e) {
+      };
+      var onMouseUp = function(e) {
         Module._iGraphicsMouseCallback(pGraphics, 1, e.offsetX, e.offsetY, e.movementX, e.movementY, e.buttons, e.button, e.shiftKey, e.ctrlKey, e.altKey);
-      });
-      canvas.addEventListener('mousemove', function(e) {
+      };
+      var onMouseMove = function(e) {
         Module._iGraphicsMouseCallback(pGraphics, 2, e.offsetX, e.offsetY, e.movementX, e.movementY, e.buttons, e.button, e.shiftKey, e.ctrlKey, e.altKey);
-      });
-      canvas.addEventListener('mouseenter', function(e) {
+      };
+      var onMouseEnter = function(e) {
         Module._iGraphicsMouseCallback(pGraphics, 3, e.offsetX, e.offsetY, e.movementX, e.movementY, e.buttons, e.button, e.shiftKey, e.ctrlKey, e.altKey);
-      });
-      canvas.addEventListener('mouseleave', function(e) {
+      };
+      var onMouseLeave = function(e) {
         Module._iGraphicsMouseCallback(pGraphics, 4, e.offsetX, e.offsetY, e.movementX, e.movementY, e.buttons, e.button, e.shiftKey, e.ctrlKey, e.altKey);
-      });
-      canvas.addEventListener('wheel', function(e) {
+      };
+      var onWheel = function(e) {
         Module._iGraphicsWheelCallback(pGraphics, e.offsetX, e.offsetY, e.deltaY, e.shiftKey, e.ctrlKey, e.altKey);
         e.preventDefault();
-      }, { passive: false });
+      };
+
+      canvas.addEventListener('mousedown', onMouseDown);
+      canvas.addEventListener('mouseup', onMouseUp);
+      canvas.addEventListener('mousemove', onMouseMove);
+      canvas.addEventListener('mouseenter', onMouseEnter);
+      canvas.addEventListener('mouseleave', onMouseLeave);
+      canvas.addEventListener('wheel', onWheel, { passive: false });
 
       // Touch events. preventDefault() stops the browser scrolling/zooming and
       // suppresses the compatibility mouse events it would otherwise synthesize
@@ -1016,10 +1053,27 @@ void IGraphicsWeb::RegisterCanvasEvents()
         }
         if (e.cancelable) e.preventDefault();
       };
-      canvas.addEventListener('touchstart', function(e) { sendTouches(0, e); }, { passive: false });
-      canvas.addEventListener('touchend', function(e) { sendTouches(1, e); }, { passive: false });
-      canvas.addEventListener('touchmove', function(e) { sendTouches(2, e); }, { passive: false });
-      canvas.addEventListener('touchcancel', function(e) { sendTouches(3, e); }, { passive: false });
+      var onTouchStart = function(e) { sendTouches(0, e); };
+      var onTouchEnd = function(e) { sendTouches(1, e); };
+      var onTouchMove = function(e) { sendTouches(2, e); };
+      var onTouchCancel = function(e) { sendTouches(3, e); };
+      canvas.addEventListener('touchstart', onTouchStart, { passive: false });
+      canvas.addEventListener('touchend', onTouchEnd, { passive: false });
+      canvas.addEventListener('touchmove', onTouchMove, { passive: false });
+      canvas.addEventListener('touchcancel', onTouchCancel, { passive: false });
+
+      canvas._iplugCleanup = function() {
+        canvas.removeEventListener('mousedown', onMouseDown);
+        canvas.removeEventListener('mouseup', onMouseUp);
+        canvas.removeEventListener('mousemove', onMouseMove);
+        canvas.removeEventListener('mouseenter', onMouseEnter);
+        canvas.removeEventListener('mouseleave', onMouseLeave);
+        canvas.removeEventListener('wheel', onWheel, { passive: false });
+        canvas.removeEventListener('touchstart', onTouchStart, { passive: false });
+        canvas.removeEventListener('touchend', onTouchEnd, { passive: false });
+        canvas.removeEventListener('touchmove', onTouchMove, { passive: false });
+        canvas.removeEventListener('touchcancel', onTouchCancel, { passive: false });
+      };
     }, this);
   }
   else
@@ -1043,22 +1097,44 @@ void IGraphicsWeb::UnregisterCanvasEvents()
 {
   const char* target = mCanvasSelector.c_str();
 
-  emscripten_set_mousedown_callback(target, this, 1, nullptr);
-  emscripten_set_mouseup_callback(target, this, 1, nullptr);
-  emscripten_set_mousemove_callback(target, this, 1, nullptr);
-  emscripten_set_mouseenter_callback(target, this, 1, nullptr);
-  emscripten_set_mouseleave_callback(target, this, 1, nullptr);
-  emscripten_set_wheel_callback(target, this, 1, nullptr);
   emscripten_set_keydown_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, this, 1, nullptr);
   emscripten_set_keyup_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, this, 1, nullptr);
-  emscripten_set_touchstart_callback(target, this, 1, nullptr);
-  emscripten_set_touchend_callback(target, this, 1, nullptr);
-  emscripten_set_touchmove_callback(target, this, 1, nullptr);
-  emscripten_set_touchcancel_callback(target, this, 1, nullptr);
+  emscripten_set_resize_callback(EMSCRIPTEN_EVENT_TARGET_WINDOW, this, 1, nullptr);
+  emscripten_set_focusout_callback("textEntry", this, 1, nullptr);
+  emscripten_set_keydown_callback("textEntry", this, 1, nullptr);
+
+  if (mInShadowDOM)
+  {
+    EM_ASM({
+      var canvas = Module.canvas;
+      if (canvas && canvas._iplugGraphics === $0) {
+        if (canvas._iplugCleanup) {
+          canvas._iplugCleanup();
+          delete canvas._iplugCleanup;
+        }
+        delete canvas._iplugGraphics;
+      }
+    }, this);
+  }
+  else
+  {
+    emscripten_set_mousedown_callback(target, this, 1, nullptr);
+    emscripten_set_mouseup_callback(target, this, 1, nullptr);
+    emscripten_set_mousemove_callback(target, this, 1, nullptr);
+    emscripten_set_mouseenter_callback(target, this, 1, nullptr);
+    emscripten_set_mouseleave_callback(target, this, 1, nullptr);
+    emscripten_set_wheel_callback(target, this, 1, nullptr);
+    emscripten_set_touchstart_callback(target, this, 1, nullptr);
+    emscripten_set_touchend_callback(target, this, 1, nullptr);
+    emscripten_set_touchmove_callback(target, this, 1, nullptr);
+    emscripten_set_touchcancel_callback(target, this, 1, nullptr);
+  }
 }
 
 IGraphicsWeb::~IGraphicsWeb()
 {
+  mCurrentPopupMenu = nullptr;
+  gColorPickerHandlerFunc = nullptr;
   iplug_popup_menu_close_js(this);
   UnregisterCanvasEvents();
   UnregisterGraphicsInstance(this);
@@ -1441,7 +1517,10 @@ namespace
     idx = 0;
     while (*path >= '0' && *path <= '9')
     {
-      idx = (idx * 10) + (*path - '0');
+      const int digit = *path - '0';
+      if (idx > (INT_MAX - digit) / 10)
+        return false;
+      idx = (idx * 10) + digit;
       ++path;
     }
 
@@ -1542,13 +1621,25 @@ void IGraphicsWeb::OnPopupMenuSelectedAsync(const char* path)
 extern "C" EMSCRIPTEN_KEEPALIVE
 void iplug_popup_menu_selected(void* pGraphics, const char* path)
 {
-  if (pGraphics)
-    static_cast<IGraphicsWeb*>(pGraphics)->OnPopupMenuSelectedAsync(path);
+  if (!pGraphics)
+    return;
+
+  auto* pWebGraphics = static_cast<IGraphicsWeb*>(pGraphics);
+  if (std::find(gGraphicsInstances.begin(), gGraphicsInstances.end(), pWebGraphics) != gGraphicsInstances.end())
+    pWebGraphics->OnPopupMenuSelectedAsync(path);
 }
 
 bool IGraphicsWeb::OpenURL(const char* url, const char* msgWindowTitle, const char* confirmMsg, const char* errMsgOnFailure)
 {
-  val::global("window").call<val>("open", std::string(url), std::string("_blank"));
+  if (!url)
+    return false;
+
+  if (strncasecmp(url, "http://", 7) != 0 &&
+      strncasecmp(url, "https://", 8) != 0 &&
+      strncasecmp(url, "mailto:", 7) != 0)
+    return false;
+
+  val::global("window").call<val>("open", std::string(url), std::string("_blank"), std::string("noopener,noreferrer"));
   
   return true;
 }

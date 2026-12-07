@@ -51,6 +51,11 @@ NS_ASSUME_NONNULL_BEGIN
   return self;
 }
 
+- (void)detach
+{
+  mIWebView = nullptr;
+}
+
 - (void)dealloc
 {
   mIWebView = nullptr;
@@ -63,7 +68,14 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)webView:(WKWebView*)webView decidePolicyForNavigationAction:(WKNavigationAction*)navigationAction decisionHandler:(void (^)(WKNavigationActionPolicy))decisionHandler
 {
-  bool allow = mIWebView->OnCanNavigateToURL([[[[navigationAction request] URL] absoluteString] UTF8String]);
+  if (!mIWebView)
+  {
+    decisionHandler(WKNavigationActionPolicyCancel);
+    return;
+  }
+
+  const char* urlStr = [[[[navigationAction request] URL] absoluteString] UTF8String];
+  bool allow = urlStr && mIWebView->OnCanNavigateToURL(urlStr);
   
   if (allow)
   {
@@ -77,16 +89,25 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void)webView:(WKWebView*)webView decidePolicyForNavigationResponse:(WKNavigationResponse*)navigationResponse decisionHandler:(void (^)(WKNavigationResponsePolicy))decisionHandler
 {
-  bool allow = mIWebView->OnCanNavigateToURL([[[[navigationResponse response] URL] absoluteString] UTF8String]);
+  if (!mIWebView)
+  {
+    decisionHandler(WKNavigationResponsePolicyCancel);
+    return;
+  }
+
+  const char* urlStr = [[[[navigationResponse response] URL] absoluteString] UTF8String];
+  bool allow = urlStr && mIWebView->OnCanNavigateToURL(urlStr);
   
   if (!allow)
   {
     decisionHandler(WKNavigationResponsePolicyCancel);
+    return;
   }
   
   if (@available(macOS 11.3, iOS 14.5, *))
   {
-    bool allowMimeType = mIWebView->OnCanDownloadMIMEType([navigationResponse.response.MIMEType UTF8String]);
+    const char* mimeStr = [navigationResponse.response.MIMEType UTF8String];
+    bool allowMimeType = mimeStr && mIWebView->OnCanDownloadMIMEType(mimeStr);
 
     if (allowMimeType)
     {
@@ -105,31 +126,45 @@ NS_ASSUME_NONNULL_BEGIN
 
 - (void) webView:(IPLUG_WKWEBVIEW*) webView didFinishNavigation:(WKNavigation*) navigation
 {
-  mIWebView->OnWebContentLoaded();
+  if (mIWebView)
+    mIWebView->OnWebContentLoaded();
 }
 
 - (void)download:(WKDownload*)download decideDestinationUsingResponse:(NSURLResponse*)response suggestedFilename:(NSString*)filename completionHandler:(void (^_Nonnull)(NSURL* _Nullable))completionHandler API_AVAILABLE(macos(11.3), ios(14.5))
 {
+  if (!mIWebView || !filename)
+  {
+    completionHandler(nil);
+    return;
+  }
   WDL_String localPath;
   mIWebView->OnGetLocalDownloadPathForFile([filename UTF8String], localPath);
+  if (localPath.GetLength() == 0)
+  {
+    completionHandler(nil);
+    return;
+  }
   downloadDestinationURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:localPath.Get()]];
   completionHandler(downloadDestinationURL);
 }
 
 - (void)download:(WKDownload*)download didReceiveData:(int64_t)length API_AVAILABLE(macos(11.3), ios(14.5))
 {
-  mIWebView->OnReceivedData(length, 0);
+  if (mIWebView)
+    mIWebView->OnReceivedData(length, 0);
 }
 
 - (void)download:(WKDownload*)download didFailWithError:(NSError*)error API_AVAILABLE(macos(11.3), ios(14.5))
 {
-  mIWebView->OnFailedToDownloadFile([[downloadDestinationURL absoluteString] UTF8String]);
+  if (mIWebView && downloadDestinationURL)
+    mIWebView->OnFailedToDownloadFile([[downloadDestinationURL absoluteString] UTF8String]);
   downloadDestinationURL = nil;
 }
 
 - (void)downloadDidFinish:(WKDownload*)download API_AVAILABLE(macos(11.3), ios(14.5))
 {
-  mIWebView->OnDownloadedFile([[downloadDestinationURL path] UTF8String]);
+  if (mIWebView && downloadDestinationURL)
+    mIWebView->OnDownloadedFile([[downloadDestinationURL path] UTF8String]);
   downloadDestinationURL = nil;
 }
 

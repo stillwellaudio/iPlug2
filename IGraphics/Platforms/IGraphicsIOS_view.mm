@@ -563,9 +563,10 @@ id IGraphicsAccessibilityIOS::HitTest(CGPoint point)
 
 - (BOOL) textFieldShouldReturn:(UITextField*) textField
 {
-  if (textField == mTextField)
+  if (textField == mTextField && mGraphics)
   {
-    mGraphics->SetControlValueAfterTextEdit([[mTextField text] UTF8String]);
+    const char* txt = [[mTextField text] UTF8String];
+    mGraphics->SetControlValueAfterTextEdit(txt ? txt : "");
     mGraphics->SetAllControlsDirty();
     
     [self endUserInput];
@@ -575,7 +576,7 @@ id IGraphicsAccessibilityIOS::HitTest(CGPoint point)
 
 - (BOOL) textField:(UITextField*) textField shouldChangeCharactersInRange:(NSRange)range replacementString:(NSString*) string
 {
-  if (!string.length)
+  if (!string.length || !mGraphics)
     return YES;
   
   // verify max length has not been exceeded
@@ -656,7 +657,10 @@ id IGraphicsAccessibilityIOS::HitTest(CGPoint point)
   void (^cancelHandler)(UIAlertAction*) = ^(UIAlertAction *action)
   {
     __strong IGRAPHICS_VIEW* strongSelf = weakSelf;
-    strongSelf->mGraphics->SetAllControlsDirty();
+    if (!strongSelf)
+      return;
+    if (strongSelf->mGraphics)
+      strongSelf->mGraphics->SetAllControlsDirty();
     [strongSelf endUserInput];
   };
     
@@ -666,8 +670,14 @@ id IGraphicsAccessibilityIOS::HitTest(CGPoint point)
   void (^okHandler)(UIAlertAction*) = ^(UIAlertAction *action)
   {
     __strong IGRAPHICS_VIEW* strongSelf = weakSelf;
-    strongSelf->mGraphics->SetControlValueAfterTextEdit([[strongSelf->mTextField text] UTF8String]);
-    strongSelf->mGraphics->SetAllControlsDirty();
+    if (!strongSelf)
+      return;
+    if (strongSelf->mGraphics && strongSelf->mTextField)
+    {
+      const char* txt = [[strongSelf->mTextField text] UTF8String];
+      strongSelf->mGraphics->SetControlValueAfterTextEdit(txt ? txt : "");
+      strongSelf->mGraphics->SetAllControlsDirty();
+    }
     [strongSelf endUserInput];
   };
     
@@ -677,10 +687,13 @@ id IGraphicsAccessibilityIOS::HitTest(CGPoint point)
     
   [mAlertController addTextFieldWithConfigurationHandler:^(UITextField* aTextField) {
     __strong IGRAPHICS_VIEW* strongSelf = weakSelf;
+    if (!strongSelf)
+      return;
     strongSelf->mTextField = aTextField;
     strongSelf->mTextFieldLength = length;
     aTextField.delegate = strongSelf;
-    [aTextField setText:[NSString stringWithUTF8String:str]];
+    NSString* pStr = str ? [NSString stringWithUTF8String:str] : @"";
+    [aTextField setText:pStr ? pStr : @""];
   }];
   [self.window.rootViewController presentViewController:mAlertController animated:YES completion:nil];
 }
@@ -692,7 +705,8 @@ id IGraphicsAccessibilityIOS::HitTest(CGPoint point)
   [mTextField setDelegate: nil];
   mAlertController = nullptr;
   mTextField = nullptr;
-  mGraphics->ClearInTextEntryControl();
+  if (mGraphics)
+    mGraphics->ClearInTextEntryControl();
 }
 
 - (void) showMessageBox: (const char*) str : (const char*) title : (EMsgBoxType) type : (IMsgBoxCompletionHandlerFunc) completionHandler

@@ -142,17 +142,19 @@ void* IGraphicsIOS::OpenWindow(void* pParent)
 void IGraphicsIOS::CloseWindow()
 {
   if (mView)
-  { 
+  {
     IGRAPHICS_VIEW* pView = (IGRAPHICS_VIEW*) mView;
+
+    // Destroy renderer resources while the view and EGL/Metal context are still valid.
+    OnViewDestroyed();
+
 #ifdef IGRAPHICS_ACCESSKIT
     pView->mAccessibility = nullptr;
     mAccessibility = nullptr;
 #endif
+    mView = nullptr;
     [pView removeFromSuperview];
     [pView release];
-    mView = nullptr;
-
-    OnViewDestroyed();
   }
 }
 
@@ -227,7 +229,7 @@ void IGraphicsIOS::PromptForFile(WDL_String& fileName, WDL_String& path, EFileAc
   
   NSString* pDefaultFileName = nil;
   NSString* pDefaultPath = nil;
-  NSMutableArray* pFileTypes = [[NSMutableArray alloc] init];
+  NSMutableArray* pFileTypes = [[[NSMutableArray alloc] init] autorelease];
 
   if (fileName.GetLength())
     pDefaultFileName = [NSString stringWithUTF8String:fileName.Get()];
@@ -243,12 +245,14 @@ void IGraphicsIOS::PromptForFile(WDL_String& fileName, WDL_String& path, EFileAc
 
   if (CStringHasContents(ext))
   {
-    NSArray* pFileExtensions = [[NSString stringWithUTF8String:ext] componentsSeparatedByString: @" "];
+    NSString* pExtStr = [NSString stringWithUTF8String:ext];
+    NSArray* pFileExtensions = pExtStr ? [pExtStr componentsSeparatedByString: @" "] : nil;
     
     for (NSString* pFileExtension in pFileExtensions)
     {
       UTType* pUTType = [UTType typeWithFilenameExtension:pFileExtension];
-      [pFileTypes addObject:pUTType];
+      if (pUTType)
+        [pFileTypes addObject:pUTType];
     }
   }
   
@@ -303,11 +307,16 @@ void IGraphicsIOS::CreatePlatformTextEntry(int paramIdx, const IText& text, cons
 
 bool IGraphicsIOS::OpenURL(const char* url, const char* msgWindowTitle, const char* confirmMsg, const char* errMsgOnFailure)
 {
-  NSURL* pNSURL = nullptr;
-  if (strstr(url, "http"))
-    pNSURL = [NSURL URLWithString:[NSString stringWithUTF8String:url]];
-  else
-    pNSURL = [NSURL fileURLWithPath:[NSString stringWithUTF8String:url]];
+  if (!url)
+    return false;
+
+  if (strncasecmp(url, "http://", 7) != 0 &&
+      strncasecmp(url, "https://", 8) != 0 &&
+      strncasecmp(url, "mailto:", 7) != 0)
+    return false;
+
+  NSString* pURLStr = [NSString stringWithUTF8String:url];
+  NSURL* pNSURL = pURLStr ? [NSURL URLWithString:pURLStr] : nil;
 
   if (pNSURL)
   {

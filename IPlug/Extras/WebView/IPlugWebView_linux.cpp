@@ -309,9 +309,21 @@ public:
 
   void GetLocalDownloadPathForFile(const char* fileName, WDL_String& path)
   {
+    path.Set("");
+    if (!fileName || !fileName[0])
+      return;
+    const char* base = fileName;
+    for (const char* p = fileName; *p; ++p)
+    {
+      if (*p == '/' || *p == '\\')
+        base = p + 1;
+    }
+    if (!base[0] || strcmp(base, ".") == 0 || strcmp(base, "..") == 0)
+      return;
     DesktopPath(path);
-    path.Append("/");
-    path.Append(fileName);
+    if (path.GetLength() > 0 && path.Get()[path.GetLength() - 1] != '/')
+      path.Append("/");
+    path.Append(base);
   }
 
 private:

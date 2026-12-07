@@ -15,6 +15,7 @@
 #include <atomic>
 #include <mutex>
 #include <cstring>
+#include <strings.h>
 #include <cstdlib>
 #include <cstdio>
 #include <dlfcn.h>
@@ -681,6 +682,7 @@ struct GTK3
   using fn_gdk_display_get_default = void* (*)();
   using fn_gdk_x11_window_foreign = void* (*)(void*, unsigned long);
   using fn_g_object_unref = void (*)(void*);
+  using fn_g_free = void (*)(void*);
   // Entry dialog
   using fn_entry_new = void* (*)();
   using fn_entry_set_text = void (*)(void*, const char*);
@@ -735,6 +737,7 @@ struct GTK3
   fn_gdk_display_get_default gdk_display_get_default = nullptr;
   fn_gdk_x11_window_foreign gdk_x11_window_foreign = nullptr;
   fn_g_object_unref g_object_unref = nullptr;
+  fn_g_free g_free = nullptr;
   fn_dialog_new_with_buttons dialog_new_with_buttons = nullptr;
   fn_dialog_get_content_area dialog_get_content_area = nullptr;
   fn_dialog_response dialog_response = nullptr;
@@ -808,6 +811,7 @@ static GTK3* LoadGTK3()
   gtk.gdk_display_get_default = (GTK3::fn_gdk_display_get_default)dlsym(gtk.handle, "gdk_display_get_default");
   gtk.gdk_x11_window_foreign = (GTK3::fn_gdk_x11_window_foreign)dlsym(gtk.handle, "gdk_x11_window_foreign_new_for_display");
   gtk.g_object_unref = (GTK3::fn_g_object_unref)dlsym(gtk.handle, "g_object_unref");
+  gtk.g_free = (GTK3::fn_g_free)dlsym(gtk.handle, "g_free");
   LOAD_GTK_SYM(gtk, dialog_new_with_buttons);
   LOAD_GTK_SYM(gtk, dialog_get_content_area);
   LOAD_GTK_SYM(gtk, dialog_response);
@@ -900,12 +904,21 @@ static void GtkPresentDialog(GTK3* pGTK, void* dialog)
 // becomes a zombie. Returns true if the launch was initiated.
 static bool LaunchDetached(const char* program, const char* arg)
 {
+  if (!program || !arg)
+    return false;
+
+  long maxFd = sysconf(_SC_OPEN_MAX);
+  if (maxFd < 3 || maxFd > 65536)
+    maxFd = 4096;
+
   pid_t pid = fork();
   if (pid == 0)
   {
     pid_t grandchild = fork();
     if (grandchild == 0)
     {
+      for (int fd = 3; fd < static_cast<int>(maxFd); ++fd)
+        close(fd);
       execlp(program, program, arg, (char*)nullptr);
       _exit(127);
     }
@@ -1033,7 +1046,9 @@ static Fontconfig* LoadFontconfig()
   LOAD_FC_SYM(fc, PatternDestroy);
   LOAD_FC_SYM(fc, PatternGetString);
 
-  if (!fc.PatternCreate || !fc.FontMatch || !fc.PatternGetString)
+  if (!fc.PatternCreate || !fc.PatternAddString || !fc.PatternAddInteger ||
+      !fc.ConfigSubstitute || !fc.DefaultSubstitute || !fc.FontMatch ||
+      !fc.PatternDestroy || !fc.PatternGetString)
   {
     dlclose(fc.handle);
     fc.handle = nullptr;
@@ -1053,10 +1068,12 @@ IGraphicsLinux::IGraphicsLinux(IGEditorDelegate& dlg, int w, int h, int fps, flo
   XInitThreads();
 }
 
-IGraphicsLinux::~IGraphicsLinux() { CloseWindow(); }
+IGraphicsLinux::~IGraphicsLinux() { CloseWindowNow(); }
 
 void* IGraphicsLinux::OpenWindow(void* pParent)
 {
+  if (mDisplay || mPlugWnd)
+    CloseWindowNow();
   StopTimer();
   mCloseRequested = false;
   mDisplay = XOpenDisplay(nullptr);
@@ -1154,8 +1171,8 @@ void* IGraphicsLinux::OpenWindow(void* pParent)
   attrs.border_pixel = 0;
 
   // X11 window must be in physical pixels (WindowWidth/Height are logical).
-  const auto physW = (unsigned)(WindowWidth() * GetScreenScale());
-  const auto physH = (unsigned)(WindowHeight() * GetScreenScale());
+  const auto physW = static_cast<unsigned>(std::max(1, static_cast<int>(WindowWidth() * GetScreenScale())));
+  const auto physH = static_cast<unsigned>(std::max(1, static_cast<int>(WindowHeight() * GetScreenScale())));
 
   mPlugWnd = XCreateWindow(mDisplay, mParentWnd, 0, clientOffY, physW, physH, 0, pVisualInfo->depth, InputOutput, pVisualInfo->visual, CWColormap | CWBorderPixel | CWEventMask, &attrs);
   XFree(pVisualInfo);
@@ -1165,8 +1182,8 @@ void* IGraphicsLinux::OpenWindow(void* pParent)
                      | PropertyChangeMask;
   attrs.background_pixel = BlackPixel(mDisplay, screen);
 
-  const auto physW = (unsigned)(WindowWidth() * GetScreenScale());
-  const auto physH = (unsigned)(WindowHeight() * GetScreenScale());
+  const auto physW = static_cast<unsigned>(std::max(1, static_cast<int>(WindowWidth() * GetScreenScale())));
+  const auto physH = static_cast<unsigned>(std::max(1, static_cast<int>(WindowHeight() * GetScreenScale())));
 
   mPlugWnd = XCreateWindow(mDisplay, mParentWnd, 0, clientOffY, physW, physH, 0, CopyFromParent, InputOutput, CopyFromParent, CWEventMask | CWBackPixel, &attrs);
 #endif
@@ -1290,6 +1307,11 @@ void IGraphicsLinux::CloseWindow()
     RequestWindowClose();
     return;
   }
+  CloseWindowNow();
+}
+
+void IGraphicsLinux::CloseWindowNow()
+{
   StopTimer();
   ResetDrag();
   HideTooltip();
@@ -1973,9 +1995,13 @@ EMsgBoxResult IGraphicsLinux::ShowMessageBox(const char* str, const char* title,
     pGTK->window_set_title(dialog, title);
   GtkPresentDialog(pGTK, dialog);
 
-  int resp = pGTK->dialog_run(dialog);
-  pGTK->widget_destroy(dialog);
-  GtkDrainEvents(pGTK);
+  int resp = kGTK_RESPONSE_CANCEL;
+  {
+    DispatchScope dispatch(mDispatchDepth);
+    resp = pGTK->dialog_run(dialog);
+    pGTK->widget_destroy(dialog);
+    GtkDrainEvents(pGTK);
+  }
 
   EMsgBoxResult result = kCANCEL;
   switch (resp)
@@ -2005,6 +2031,9 @@ EMsgBoxResult IGraphicsLinux::ShowMessageBox(const char* str, const char* title,
 
 bool IGraphicsLinux::RevealPathInExplorerOrFinder(WDL_String& path, bool select)
 {
+  if (!path.GetLength())
+    return false;
+
   // Open parent directory with xdg-open
   WDL_String dir(path);
   if (select)
@@ -2014,6 +2043,10 @@ bool IGraphicsLinux::RevealPathInExplorerOrFinder(WDL_String& path, bool select)
     if (strrchr(dir.Get(), '/'))
       dir.remove_filepart(false);
   }
+
+  // Prevent leading '-' from being parsed as an option by xdg-open.
+  if (dir.Get()[0] == '-')
+    dir.Insert("./", 0);
 
   return LaunchDetached("xdg-open", dir.Get());
 }
@@ -2064,25 +2097,32 @@ void IGraphicsLinux::PromptForFile(WDL_String& fileName, WDL_String& path, EFile
     pGTK->file_chooser_set_current_name(dialog, fileName.Get());
   GtkPresentDialog(pGTK, dialog);
 
-  if (pGTK->dialog_run(dialog) == kGTK_RESPONSE_OK)
   {
-    char* chosen = pGTK->file_chooser_get_filename(dialog);
-    if (chosen)
+    DispatchScope dispatch(mDispatchDepth);
+    if (pGTK->dialog_run(dialog) == kGTK_RESPONSE_OK)
     {
-      outFile.Set(chosen);
-      const char* slash = strrchr(chosen, '/');
-      if (slash)
-        outPath.Set(chosen, (int)(slash - chosen + 1));
-      free(chosen);
+      char* chosen = pGTK->file_chooser_get_filename(dialog);
+      if (chosen)
+      {
+        outFile.Set(chosen);
+        const char* slash = strrchr(chosen, '/');
+        if (slash)
+          outPath.Set(chosen, (int)(slash - chosen + 1));
+        if (pGTK->g_free)
+          pGTK->g_free(chosen);
+        else
+          free(chosen);
+      }
+      else
+        fprintf(stderr, "File dialog accepted without a selected file\n");
     }
-    else
-      fprintf(stderr, "File dialog accepted without a selected file\n");
+
+    pGTK->widget_destroy(dialog);
+    GtkDrainEvents(pGTK);
   }
 
-  pGTK->widget_destroy(dialog);
-  GtkDrainEvents(pGTK);
-
-  complete();
+  if (!mCloseRequested)
+    complete();
 }
 
 void IGraphicsLinux::PromptForDirectory(WDL_String& dir, IFileDialogCompletionHandlerFunc completionHandler)
@@ -2114,24 +2154,31 @@ void IGraphicsLinux::PromptForDirectory(WDL_String& dir, IFileDialogCompletionHa
     pGTK->file_chooser_set_current_folder(dialog, dir.Get());
   GtkPresentDialog(pGTK, dialog);
 
-  if (pGTK->dialog_run(dialog) == kGTK_RESPONSE_OK)
   {
-    char* chosen = pGTK->file_chooser_get_filename(dialog);
-    if (chosen)
+    DispatchScope dispatch(mDispatchDepth);
+    if (pGTK->dialog_run(dialog) == kGTK_RESPONSE_OK)
     {
-      outDir.Set(chosen);
-      if (outDir.GetLength() && outDir.Get()[outDir.GetLength() - 1] != '/')
-        outDir.Append("/");
-      free(chosen);
+      char* chosen = pGTK->file_chooser_get_filename(dialog);
+      if (chosen)
+      {
+        outDir.Set(chosen);
+        if (outDir.GetLength() && outDir.Get()[outDir.GetLength() - 1] != '/')
+          outDir.Append("/");
+        if (pGTK->g_free)
+          pGTK->g_free(chosen);
+        else
+          free(chosen);
+      }
+      else
+        fprintf(stderr, "Directory dialog accepted without a selected directory\n");
     }
-    else
-      fprintf(stderr, "Directory dialog accepted without a selected directory\n");
+
+    pGTK->widget_destroy(dialog);
+    GtkDrainEvents(pGTK);
   }
 
-  pGTK->widget_destroy(dialog);
-  GtkDrainEvents(pGTK);
-
-  complete();
+  if (!mCloseRequested)
+    complete();
 }
 
 bool IGraphicsLinux::PromptForColor(IColor& color, const char* str, IColorPickerHandlerFunc func)
@@ -2141,6 +2188,8 @@ bool IGraphicsLinux::PromptForColor(IColor& color, const char* str, IColorPicker
     return false;
 
   void* dialog = pGTK->color_chooser_dialog_new(str ? str : "Choose Color", nullptr);
+  if (!dialog)
+    return false;
 
   if (pGTK->color_chooser_set_rgba)
   {
@@ -2149,26 +2198,53 @@ bool IGraphicsLinux::PromptForColor(IColor& color, const char* str, IColorPicker
   }
   GtkPresentDialog(pGTK, dialog);
 
-  const bool accepted = (pGTK->dialog_run(dialog) == kGTK_RESPONSE_OK);
-
-  if (accepted && pGTK->color_chooser_get_rgba)
+  bool accepted = false;
   {
-    GdkRGBA rgba = {};
-    pGTK->color_chooser_get_rgba(dialog, &rgba);
-    color.R = (int)(rgba.red * 255.0 + 0.5);
-    color.G = (int)(rgba.green * 255.0 + 0.5);
-    color.B = (int)(rgba.blue * 255.0 + 0.5);
-    color.A = (int)(rgba.alpha * 255.0 + 0.5);
-    if (func)
-      func(color);
+    DispatchScope dispatch(mDispatchDepth);
+    accepted = (pGTK->dialog_run(dialog) == kGTK_RESPONSE_OK);
+
+    if (accepted && !mCloseRequested && pGTK->color_chooser_get_rgba)
+    {
+      GdkRGBA rgba = {};
+      pGTK->color_chooser_get_rgba(dialog, &rgba);
+      color.R = (int)(rgba.red * 255.0 + 0.5);
+      color.G = (int)(rgba.green * 255.0 + 0.5);
+      color.B = (int)(rgba.blue * 255.0 + 0.5);
+      color.A = (int)(rgba.alpha * 255.0 + 0.5);
+    }
+
+    pGTK->widget_destroy(dialog);
+    GtkDrainEvents(pGTK);
   }
 
-  pGTK->widget_destroy(dialog);
-  GtkDrainEvents(pGTK);
-  return accepted;
+  if (accepted && !mCloseRequested && func)
+    func(color);
+
+  return accepted && !mCloseRequested;
 }
 
-bool IGraphicsLinux::OpenURL(const char* url, const char* msgWindowTitle, const char* confirmMsg, const char* errMsgOnFailure) { return LaunchDetached("xdg-open", url); }
+bool IGraphicsLinux::OpenURL(const char* url, const char* msgWindowTitle, const char* confirmMsg, const char* errMsgOnFailure)
+{
+  if (!url)
+    return false;
+
+  if (strncasecmp(url, "http://", 7) != 0 &&
+      strncasecmp(url, "https://", 8) != 0 &&
+      strncasecmp(url, "mailto:", 7) != 0)
+    return false;
+
+  if (CStringHasContents(confirmMsg))
+  {
+    if (ShowMessageBox(confirmMsg, msgWindowTitle ? msgWindowTitle : "", kMB_YESNO, nullptr) != kYES)
+      return false;
+  }
+
+  const bool ok = LaunchDetached("xdg-open", url);
+  if (!ok && CStringHasContents(errMsgOnFailure))
+    ShowMessageBox(errMsgOnFailure, msgWindowTitle ? msgWindowTitle : "", kMB_OK, nullptr);
+
+  return ok;
+}
 
 bool IGraphicsLinux::GetTextFromClipboard(WDL_String& str)
 {
@@ -2252,6 +2328,8 @@ struct GtkMenuState
 static void* BuildGtkMenu(GTK3* pGTK, IPopupMenu& menu, GtkMenuState* pState)
 {
   void* gtkMenu = pGTK->menu_new();
+  if (!gtkMenu)
+    return nullptr;
 
   for (int i = 0; i < menu.NItems(); ++i)
   {
@@ -2287,7 +2365,8 @@ static void* BuildGtkMenu(GTK3* pGTK, IPopupMenu& menu, GtkMenuState* pState)
     if (pItem->GetSubmenu() && pGTK->menu_item_set_submenu)
     {
       void* sub = BuildGtkMenu(pGTK, *pItem->GetSubmenu(), pState);
-      pGTK->menu_item_set_submenu(gtkItem, sub);
+      if (sub)
+        pGTK->menu_item_set_submenu(gtkItem, sub);
     }
     else if (pItem->GetEnabled() && !pItem->GetIsTitle() && !pItem->GetIsSeparator() && pGTK->signal_connect_data)
     {
@@ -2308,8 +2387,8 @@ static void* BuildGtkMenu(GTK3* pGTK, IPopupMenu& menu, GtkMenuState* pState)
         d->state->chosenIdx = d->idx;
       };
 
-      // GDestroyNotify frees the ActivateData when the signal is disconnected.
-      auto destroyCb = +[](void* userData) { delete static_cast<ActivateData*>(userData); };
+      // GClosureNotify signature: void destroy(gpointer userData, GClosure* closure)
+      auto destroyCb = +[](void* userData, void*) { delete static_cast<ActivateData*>(userData); };
 
       pGTK->signal_connect_data(gtkItem, "activate", (void*)activateCb, ad, (void*)destroyCb, 0);
     }
@@ -2358,6 +2437,8 @@ void* IGraphicsLinux::CreateGdkButtonPressEvent(void* gtkHandle, void* gdkDispla
     return nullptr;
 
   auto* pEvent = static_cast<GdkEventButtonABI*>(event_new(kGDK_BUTTON_PRESS));
+  if (!pEvent)
+    return nullptr;
   pEvent->window = object_ref(gdkWindow); // gdk_event_free() unrefs it
   pEvent->send_event = 0;
   pEvent->time = static_cast<uint32_t>(mLastPressTime);
@@ -2394,6 +2475,8 @@ IPopupMenu* IGraphicsLinux::CreatePlatformPopupMenu(IPopupMenu& menu, const IREC
 
   GtkMenuState state;
   void* gtkMenu = BuildGtkMenu(pGTK, menu, &state);
+  if (!gtkMenu)
+    return nullptr;
 
   // Quit the GTK main loop when the menu is dismissed (deactivate signal).
   if (pGTK->signal_connect_data)
@@ -2461,14 +2544,20 @@ IPopupMenu* IGraphicsLinux::CreatePlatformPopupMenu(IPopupMenu& menu, const IREC
   // Run a nested GTK main loop — blocks until the menu closes. If GTK did not
   // show the menu (e.g. its pointer grab failed) "deactivate" never fires, and
   // the loop would block the application forever, so skip it.
-  if (!pGTK->widget_get_mapped || pGTK->widget_get_mapped(gtkMenu))
-    pGTK->main();
-  else
-    fprintf(stderr, "IGraphicsLinux: GTK did not show the popup menu\n");
+  {
+    DispatchScope dispatch(mDispatchDepth);
+    if (!pGTK->widget_get_mapped || pGTK->widget_get_mapped(gtkMenu))
+      pGTK->main();
+    else
+      fprintf(stderr, "IGraphicsLinux: GTK did not show the popup menu\n");
 
-  // GTK owns the menu widget tree; destroy it.
-  pGTK->widget_destroy(gtkMenu);
-  GtkDrainEvents(pGTK);
+    // GTK owns the menu widget tree; destroy it.
+    pGTK->widget_destroy(gtkMenu);
+    GtkDrainEvents(pGTK);
+  }
+
+  if (mCloseRequested)
+    return nullptr;
 
   if (state.pMenu && state.chosenIdx >= 0)
   {
@@ -2501,8 +2590,22 @@ void IGraphicsLinux::CreatePlatformTextEntry(int paramIdx, const IText& text, co
   ReleaseMouseCapture();
 
   void* dialog = pGTK->dialog_new_with_buttons("Edit Value", nullptr, kGTK_DIALOG_MODAL, "_Cancel", kGTK_RESPONSE_CANCEL, "_OK", kGTK_RESPONSE_OK, nullptr);
+  if (!dialog)
+  {
+    ClearInTextEntryControl();
+    return;
+  }
 
   void* entry = pGTK->entry_new();
+  void* contentArea = pGTK->dialog_get_content_area(dialog);
+  if (!entry || !contentArea)
+  {
+    pGTK->widget_destroy(dialog);
+    GtkDrainEvents(pGTK);
+    ClearInTextEntryControl();
+    return;
+  }
+
   if (pGTK->entry_set_text && str)
     pGTK->entry_set_text(entry, str);
   if (pGTK->entry_set_max_length && length > 0)
@@ -2519,7 +2622,6 @@ void IGraphicsLinux::CreatePlatformTextEntry(int paramIdx, const IText& text, co
     pGTK->signal_connect_data(entry, "activate", (void*)activateCb, dialog, nullptr, 0);
   }
 
-  void* contentArea = pGTK->dialog_get_content_area(dialog);
   pGTK->box_pack_start(contentArea, entry, 1, 1, 0);
 
   // Open the dialog just below the control being edited. This must happen before it
@@ -2542,20 +2644,27 @@ void IGraphicsLinux::CreatePlatformTextEntry(int paramIdx, const IText& text, co
     pGTK->widget_show_all(dialog);
   GtkPresentDialog(pGTK, dialog);
 
-  int response = pGTK->dialog_run(dialog);
-
-  if (response == kGTK_RESPONSE_OK)
+  int response = kGTK_RESPONSE_CANCEL;
+  WDL_String entryText;
   {
-    const char* result = pGTK->entry_get_text(entry);
-    SetControlValueAfterTextEdit(result ? result : "");
-  }
-  else
-  {
-    ClearInTextEntryControl();
+    DispatchScope dispatch(mDispatchDepth);
+    response = pGTK->dialog_run(dialog);
+    if (response == kGTK_RESPONSE_OK)
+    {
+      const char* result = pGTK->entry_get_text(entry);
+      entryText.Set(result ? result : "");
+    }
+    pGTK->widget_destroy(dialog);
+    GtkDrainEvents(pGTK);
   }
 
-  pGTK->widget_destroy(dialog);
-  GtkDrainEvents(pGTK);
+  if (!mCloseRequested)
+  {
+    if (response == kGTK_RESPONSE_OK)
+      SetControlValueAfterTextEdit(entryText.Get());
+    else
+      ClearInTextEntryControl();
+  }
 }
 
 PlatformFontPtr IGraphicsLinux::LoadPlatformFont(const char* fontID, const char* fileNameOrResID)

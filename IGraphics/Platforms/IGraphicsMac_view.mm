@@ -591,10 +591,16 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink, const CVTimeSt
 
 - (void) setTimer
 {
+  [self killTimer];
+
+  if (!mGraphics)
+    return;
+
 #ifdef IGRAPHICS_CVDISPLAYLINK
+  __block IGRAPHICS_VIEW* weakSelf = self;
   mDisplaySource = dispatch_source_create(DISPATCH_SOURCE_TYPE_DATA_ADD, 0, 0, dispatch_get_main_queue());
   dispatch_source_set_event_handler(mDisplaySource, ^(){
-    [self render];
+    [weakSelf render];
   });
   dispatch_resume(mDisplaySource);
 
@@ -622,32 +628,80 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink, const CVTimeSt
   
   CVDisplayLinkStart(mDisplayLink);
 #else
-  double sec = 1.0 / (double) mGraphics->FPS();
+  const int fps = mGraphics->FPS();
+  double sec = 1.0 / (double) (fps > 0 ? fps : 60);
   mTimer = [NSTimer timerWithTimeInterval:sec target:self selector:@selector(onTimer:) userInfo:nil repeats:YES];
   [[NSRunLoop currentRunLoop] addTimer: mTimer forMode: (NSString*) kCFRunLoopCommonModes];
 #endif
+}
+
+- (void) detachGraphics
+{
+  if (mTextFieldView)
+    [self endUserInput];
+
+  if (mOwnsColorPanelTarget && [NSColorPanel sharedColorPanelExists])
+  {
+    NSColorPanel* colorPanel = [NSColorPanel sharedColorPanel];
+    [colorPanel setTarget:nil];
+    [colorPanel setAction:NULL];
+  }
+  mOwnsColorPanelTarget = false;
+
+  mColorPickerFunc = nullptr;
+  [self killTimer];
+  [[NSNotificationCenter defaultCenter] removeObserver:self];
+  mGraphics = nullptr;
 }
 
 - (void) killTimer
 {
   [self resetTooltipState];
 #ifdef IGRAPHICS_CVDISPLAYLINK
-  CVDisplayLinkStop(mDisplayLink);
-  dispatch_source_cancel(mDisplaySource);
-  CVDisplayLinkRelease(mDisplayLink);
-  mDisplayLink = nil;
+  if (mDisplayLink)
+  {
+    CVDisplayLinkStop(mDisplayLink);
+    CVDisplayLinkRelease(mDisplayLink);
+    mDisplayLink = nil;
+  }
+  if (mDisplaySource)
+  {
+    dispatch_source_cancel(mDisplaySource);
+    dispatch_release(mDisplaySource);
+    mDisplaySource = nil;
+  }
 #else
-  [mTimer invalidate];
-  mTimer = nullptr;
+  if (mTimer)
+  {
+    [mTimer invalidate];
+    mTimer = nullptr;
+  }
 #endif
 }
 
 - (void) dealloc
 {
-  if([NSColorPanel sharedColorPanelExists])
-    [[NSColorPanel sharedColorPanel] close];
-  
-  [self resetTooltipState];
+  if ([NSColorPanel sharedColorPanelExists])
+  {
+    NSColorPanel* colorPanel = [NSColorPanel sharedColorPanel];
+    if (mOwnsColorPanelTarget)
+    {
+      [colorPanel setTarget:nil];
+      [colorPanel setAction:NULL];
+      mOwnsColorPanelTarget = false;
+    }
+    [colorPanel close];
+  }
+
+  if (mTextFieldView)
+  {
+    [mTextFieldView setDelegate:nil];
+    [mTextFieldView removeFromSuperview];
+    [mTextFieldView release];
+    mTextFieldView = nullptr;
+  }
+
+  [self killTimer];
   [mTooltipPanel release];
   mTooltipPanel = nil;
   [mTooltipLabel release];
@@ -672,6 +726,9 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink, const CVTimeSt
 
 - (void) viewDidChangeEffectiveAppearance
 {
+  if (!mGraphics)
+    return;
+
   if (@available(macOS 10.14, *)) {
     BOOL isDarkMode = [[[self effectiveAppearance] name] isEqualToString: (NSAppearanceNameDarkAqua)];
     mGraphics->OnAppearanceChanged(isDarkMode ? EUIAppearance::Dark : EUIAppearance::Light);
@@ -838,7 +895,7 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink, const CVTimeSt
 {
   NSWindow* pWindow = [self window];
   
-  if (!pWindow)
+  if (!pWindow || !mGraphics)
     return;
   
   CGFloat newScale = [pWindow backingScaleFactor];
@@ -890,6 +947,9 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink, const CVTimeSt
 
 - (void) render
 {
+  if (!mGraphics)
+    return;
+
   mDirtyRects.Clear();
   
   if (mGraphics->IsDirty(mDirtyRects))
@@ -1114,6 +1174,12 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink, const CVTimeSt
 - (void) keyDown: (NSEvent*) pEvent
 {
   [self resetTooltipState];
+  if (!mGraphics)
+  {
+    [[self nextResponder] keyDown:pEvent];
+    return;
+  }
+
   int flag = 0;
   int code = MacKeyEventToVK(pEvent, flag);
   NSString *s = [pEvent charactersIgnoringModifiers];
@@ -1145,6 +1211,12 @@ static CVReturn displayLinkCallback(CVDisplayLinkRef displayLink, const CVTimeSt
 
 - (void) keyUp: (NSEvent*) pEvent
 {
+  if (!mGraphics)
+  {
+    [[self nextResponder] keyUp:pEvent];
+    return;
+  }
+
   int flag = 0;
   int code = MacKeyEventToVK(pEvent, flag);
   NSString *s = [pEvent charactersIgnoringModifiers];
@@ -1192,8 +1264,14 @@ static void MakeCursorFromName(NSCursor*& cursor, const char *name)
   NSString* imagePath = [NSString stringWithFormat:@"%s%s/cursor.pdf", basePath, name];
   NSString* infoPath = [NSString stringWithFormat:@"file:%s%s/info.plist", basePath, name];
   NSImage* fileImage = [[NSImage alloc] initByReferencingFile: imagePath];
-  NSImage *cursorImage = [[NSImage alloc] initWithSize:[fileImage size]];
   NSDictionary* info = [NSDictionary dictionaryWithContentsOfURL:[NSURL URLWithString:infoPath]];
+  if (!fileImage || !info || [fileImage size].width <= 0.0 || [fileImage size].height <= 0.0)
+  {
+    [fileImage release];
+    return;
+  }
+
+  NSImage *cursorImage = [[NSImage alloc] initWithSize:[fileImage size]];
   
   // get info from dictionary
   double hotX = [info[@"hotx-scaled"] doubleValue];
@@ -1201,10 +1279,11 @@ static void MakeCursorFromName(NSCursor*& cursor, const char *name)
   double blur = [info[@"blur"] doubleValue];
   double offsetX = [info[@"shadowoffsetx"] doubleValue];
   double offsetY = [info[@"shadowoffsety"] doubleValue];
-  double red = [info[@"shadowcolor"][0] doubleValue];
-  double green = [info[@"shadowcolor"][1] doubleValue];
-  double blue = [info[@"shadowcolor"][2] doubleValue];
-  double alpha = [info[@"shadowcolor"][3] doubleValue];
+  NSArray* shadowColorArr = [info[@"shadowcolor"] isKindOfClass:[NSArray class]] ? info[@"shadowcolor"] : nil;
+  double red = [shadowColorArr count] > 0 ? [shadowColorArr[0] doubleValue] : 0.0;
+  double green = [shadowColorArr count] > 1 ? [shadowColorArr[1] doubleValue] : 0.0;
+  double blue = [shadowColorArr count] > 2 ? [shadowColorArr[2] doubleValue] : 0.0;
+  double alpha = [shadowColorArr count] > 3 ? [shadowColorArr[3] doubleValue] : 0.0;
   CGColorRef shadowColor = CGColorCreateGenericRGB(red, green, blue, alpha);
   
   for (int scale = 1; scale <= 4; scale++)
@@ -1214,29 +1293,40 @@ static void MakeCursorFromName(NSCursor*& cursor, const char *name)
     [xform scaleBy:scale];
     id hints = @{ NSImageHintCTM: xform };
     CGImageRef rasterCGImage = [fileImage CGImageForProposedRect:NULL context:nil hints:hints];
+    if (!rasterCGImage)
+      continue;
     
     // apply shadow
     size_t width = CGImageGetWidth(rasterCGImage);
     size_t height = CGImageGetHeight(rasterCGImage);
+    if (width == 0 || height == 0)
+      continue;
+
     CGSize offset = CGSize { static_cast<CGFloat>(offsetX * scale), static_cast<CGFloat>(offsetY * scale) };
     CGContextRef shadowContext = CGBitmapContextCreate(NULL, width, height, CGImageGetBitsPerComponent(rasterCGImage), 0, CGImageGetColorSpace(rasterCGImage), CGImageGetBitmapInfo(rasterCGImage));
+    if (!shadowContext)
+      continue;
+
     CGContextSetShadowWithColor(shadowContext, offset, blur * scale, shadowColor);
     CGContextDrawImage(shadowContext, CGRectMake(0, 0, width, height), rasterCGImage);
     CGImageRef shadowCGImage = CGBitmapContextCreateImage(shadowContext);
-    
-    // add to cursor inmge
-    NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:shadowCGImage];
-    [rep setSize:[fileImage size]];
-    [cursorImage addRepresentation:rep];
+    if (shadowCGImage)
+    {
+      // add to cursor image
+      NSBitmapImageRep *rep = [[NSBitmapImageRep alloc] initWithCGImage:shadowCGImage];
+      [rep setSize:[fileImage size]];
+      [cursorImage addRepresentation:rep];
+      [rep release];
+      CGImageRelease(shadowCGImage);
+    }
     
     // release
-    [rep release];
     CGContextRelease(shadowContext);
-    CGImageRelease(shadowCGImage);
   }
   
   // create cursor
-  cursor = [[NSCursor alloc] initWithImage:cursorImage hotSpot:NSMakePoint(hotX, hotY)];
+  if ([[cursorImage representations] count] > 0)
+    cursor = [[NSCursor alloc] initWithImage:cursorImage hotSpot:NSMakePoint(hotX, hotY)];
   
   // release
   [cursorImage release];
@@ -1327,21 +1417,34 @@ static void MakeCursorFromName(NSCursor*& cursor, const char *name)
 
 - (void) removeFromSuperview
 {
+  [[self retain] autorelease];
+
   if (mTextFieldView)
-    [self endUserInput ];
+    [self endUserInput];
   
-  mGraphics->SetPlatformContext(nullptr);
+  if (mGraphics)
+  {
+    IGraphicsMac* pGraphics = mGraphics;
+    mGraphics = nullptr;
+    pGraphics->SetPlatformContext(nullptr);
     
-  //For some APIs (AUv2) this is where we know about the window being closed, close via delegate
-  mGraphics->GetDelegate()->CloseWindow();
+    //For some APIs (AUv2) this is where we know about the window being closed, close via delegate
+    pGraphics->GetDelegate()->CloseWindow();
+  }
   [super removeFromSuperview];
 }
 
 - (void) controlTextDidEndEditing: (NSNotification*) aNotification
 {
-  char* txt = (char*)[[mTextFieldView stringValue] UTF8String];
+  if (!mGraphics || !mTextFieldView)
+  {
+    [self endUserInput];
+    return;
+  }
 
-  mGraphics->SetControlValueAfterTextEdit(txt);
+  const char* txt = [[mTextFieldView stringValue] UTF8String];
+
+  mGraphics->SetControlValueAfterTextEdit(txt ? txt : "");
   mGraphics->SetAllControlsDirty();
 
   [self endUserInput ];
@@ -1353,7 +1456,8 @@ static void MakeCursorFromName(NSCursor*& cursor, const char *name)
   if (commandSelector == @selector(cancelOperation:))
   {
     [self endUserInput ];
-    mGraphics->SetAllControlsDirty();
+    if (mGraphics)
+      mGraphics->SetAllControlsDirty();
     return YES;
   }
   return NO;
@@ -1369,7 +1473,7 @@ static void MakeCursorFromName(NSCursor*& cursor, const char *name)
   
   auto selectedItemIdx = menu.GetChosenItemIdx();
 
-  if (selectedItemIdx > -1)
+  if (selectedItemIdx >= 0 && selectedItemIdx < [pNSMenu numberOfItems])
   {
     pSelectedItem = [pNSMenu itemAtIndex:selectedItemIdx];
   }
@@ -1398,7 +1502,7 @@ static void MakeCursorFromName(NSCursor*& cursor, const char *name)
 
 - (void) createTextEntry: (int) paramIdx : (const IText&) text : (const char*) str : (int) length : (NSRect) areaRect;
 {
-  if (mTextFieldView)
+  if (!mGraphics || mTextFieldView)
     return;
 
   mTextFieldView = [[IGRAPHICS_TEXTFIELD alloc] initWithFrame: areaRect];
@@ -1407,15 +1511,19 @@ static void MakeCursorFromName(NSCursor*& cursor, const char *name)
   {
     IGRAPHICS_TEXTFIELDCELL* pCell = [[IGRAPHICS_TEXTFIELDCELL alloc] initTextCell:@"textfield"];
     [mTextFieldView setCell: pCell];
+    [pCell release];
     [mTextFieldView setEditable: TRUE];
     [mTextFieldView setDrawsBackground: TRUE];
   }
 
   CoreTextFontDescriptor* CTFontDescriptor = CoreTextHelpers::GetCTFontDescriptor(text, sFontDescriptorCache);
-  double ratio = CTFontDescriptor->GetEMRatio() * mGraphics->GetDrawScale();
-  NSFontDescriptor* fontDescriptor = (NSFontDescriptor*) CTFontDescriptor->GetDescriptor();
-  NSFont* font = [NSFont fontWithDescriptor: fontDescriptor size: text.mSize * ratio];
-  [mTextFieldView setFont: font];
+  if (CTFontDescriptor)
+  {
+    double ratio = CTFontDescriptor->GetEMRatio() * mGraphics->GetDrawScale();
+    NSFontDescriptor* fontDescriptor = (NSFontDescriptor*) CTFontDescriptor->GetDescriptor();
+    NSFont* font = [NSFont fontWithDescriptor: fontDescriptor size: text.mSize * ratio];
+    [mTextFieldView setFont: font];
+  }
   
   switch (text.mAlign)
   {
@@ -1464,7 +1572,8 @@ static void MakeCursorFromName(NSCursor*& cursor, const char *name)
   [mTextFieldView setTextColor:ToNSColor(text.mTextEntryFGColor)];
   [mTextFieldView setBackgroundColor:ToNSColor(text.mTextEntryBGColor)];
 
-  [mTextFieldView setStringValue: [NSString stringWithUTF8String:str]];
+  NSString* pInitialStr = str ? [NSString stringWithUTF8String:str] : @"";
+  [mTextFieldView setStringValue: pInitialStr ? pInitialStr : @""];
 
 #ifndef COCOA_TEXTENTRY_BORDERED
   [mTextFieldView setBordered: NO];
@@ -1481,20 +1590,27 @@ static void MakeCursorFromName(NSCursor*& cursor, const char *name)
 
 - (void) endUserInput
 {
-  [mTextFieldView setDelegate: nil];
-  [mTextFieldView removeFromSuperview];
+  if (mTextFieldView)
+  {
+    [mTextFieldView setDelegate: nil];
+    [mTextFieldView removeFromSuperview];
+    [mTextFieldView release];
+    mTextFieldView = nullptr;
+  }
 
   NSWindow* pWindow = [self window];
-  [pWindow makeFirstResponder: self];
+  if (pWindow)
+    [pWindow makeFirstResponder: self];
 
-  mTextFieldView = nullptr;
-  mGraphics->ClearInTextEntryControl();
+  if (mGraphics)
+    mGraphics->ClearInTextEntryControl();
 }
 
 - (BOOL) promptForColor: (IColor&) color : (IColorPickerHandlerFunc) func;
 {
   NSColorPanel* colorPanel = [NSColorPanel sharedColorPanel];
   mColorPickerFunc = func;
+  mOwnsColorPanelTarget = (colorPanel != nil);
 
   [colorPanel setTarget:self];
   [colorPanel setShowsAlpha: TRUE];
@@ -1507,7 +1623,8 @@ static void MakeCursorFromName(NSCursor*& cursor, const char *name)
 
 - (void) onColorPicked: (NSColorPanel*) pColorPanel
 {
-  mColorPickerFunc(FromNSColor([pColorPanel color]));
+  if (mGraphics && mColorPickerFunc)
+    mColorPickerFunc(FromNSColor([pColorPanel color]));
 }
 
 static const NSTimeInterval kStwTooltipHoverDelay = 0.6;
@@ -1766,31 +1883,53 @@ static const CGFloat kStwTooltipMaxWidth = 280.0;
 
 - (BOOL) performDragOperation: (id<NSDraggingInfo>) sender
 {
+  if (!mGraphics)
+    return NO;
+
   NSPasteboard* pPasteBoard = [sender draggingPasteboard];
 
   if ([[pPasteBoard types] containsObject:NSFilenamesPboardType])
   {
-    NSArray* pFiles = [pPasteBoard propertyListForType:NSFilenamesPboardType];
+    id propList = [pPasteBoard propertyListForType:NSFilenamesPboardType];
+    if (![propList isKindOfClass:[NSArray class]])
+      return NO;
+
+    NSArray* pFiles = (NSArray*) propList;
     NSPoint point = [sender draggingLocation];
     NSPoint relativePoint = [self convertPoint: point fromView:nil];
 
     const float scale = mGraphics->GetDrawScale();
+    if (scale <= 0.f)
+      return NO;
+
     const float x = relativePoint.x / scale;
     const float y = relativePoint.y / scale;
     if ([pFiles count] == 1)
     {
-      NSString* pFirstFile = [pFiles firstObject];
-      mGraphics->OnDrop([pFirstFile UTF8String], x, y);
+      id pFirstObj = [pFiles firstObject];
+      if ([pFirstObj isKindOfClass:[NSString class]])
+      {
+        const char* path = [(NSString*) pFirstObj UTF8String];
+        if (path)
+          mGraphics->OnDrop(path, x, y);
+      }
     }
     else if ([pFiles count] > 1)
     {
-      std::vector<const char*> paths([pFiles count]);
-      for (auto i = 0; i < [pFiles count]; i++)
+      std::vector<const char*> paths;
+      paths.reserve([pFiles count]);
+      for (NSUInteger i = 0; i < [pFiles count]; i++)
       {
-        NSString* pFile = [pFiles objectAtIndex: i];
-        paths[i] = [pFile UTF8String];
+        id pObj = [pFiles objectAtIndex: i];
+        if ([pObj isKindOfClass:[NSString class]])
+        {
+          const char* path = [(NSString*) pObj UTF8String];
+          if (path)
+            paths.push_back(path);
+        }
       }
-      mGraphics->OnDropMultiple(paths, x, y);
+      if (!paths.empty())
+        mGraphics->OnDropMultiple(paths, x, y);
     }
   }
   return YES;
@@ -1804,7 +1943,10 @@ static const CGFloat kStwTooltipMaxWidth = 280.0;
 #if defined IGRAPHICS_METAL || defined IGRAPHICS_GLES2 || defined IGRAPHICS_GLES3
 - (void) frameDidChange:(NSNotification*) pNotification
 {
-  CGFloat scale = [[self window] backingScaleFactor];
+  NSWindow* pWindow = [self window];
+  CGFloat scale = pWindow ? [pWindow backingScaleFactor] : [[NSScreen mainScreen] backingScaleFactor];
+  if (scale <= 0.0)
+    scale = 1.0;
 
   [(CAMetalLayer*)[self layer] setDrawableSize:CGSizeMake(self.frame.size.width * scale,
                                                           self.frame.size.height * scale)];

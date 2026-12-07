@@ -738,9 +738,13 @@ LRESULT CALLBACK IGraphicsWin::WndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARA
           }
           else if (pTI->dwFlags & TOUCHEVENTF_MOVE)
           {
-            IMouseInfo previous = pGraphics->mDeltaCapture.find(info.ms.touchID)->second;
-            info.dX = info.x - previous.x;
-            info.dY = info.y - previous.y;
+            auto it = pGraphics->mDeltaCapture.find(info.ms.touchID);
+            if (it != pGraphics->mDeltaCapture.end())
+            {
+              IMouseInfo previous = it->second;
+              info.dX = info.x - previous.x;
+              info.dY = info.y - previous.y;
+            }
             movelist.push_back(info);
             pGraphics->mDeltaCapture[info.ms.touchID] = info;
           }
@@ -1369,7 +1373,13 @@ void* IGraphicsWin::OpenWindow(void* pParent)
 
   mPlugWnd = CreateWindowW(wndClassName, L"IPlug", WS_CHILD | WS_VISIBLE | WS_CLIPCHILDREN | WS_CLIPSIBLINGS, x, y, w, h, mParentWnd, 0, mHInstance, this);
 
-  if (mPlugWnd)
+  if (!mPlugWnd)
+  {
+    if (--nWndClassReg == 0)
+      UnregisterClassW(wndClassName, mHInstance);
+    return nullptr;
+  }
+
   {
     const HRESULT oleResult = OleInitialize(nullptr);
     mOleInitialized = SUCCEEDED(oleResult);
@@ -1410,16 +1420,9 @@ void* IGraphicsWin::OpenWindow(void* pParent)
     RegisterTouchWindow(mPlugWnd, 0);
   }
 
-  if (!mPlugWnd && --nWndClassReg == 0)
-  {
-    UnregisterClassW(wndClassName, mHInstance);
-  }
-  else
-  {
-    SetAllControlsDirty();
-  }
+  SetAllControlsDirty();
 
-  if (mPlugWnd && TooltipsEnabled())
+  if (TooltipsEnabled())
   {
     UpdateTooltips();
 
@@ -1499,6 +1502,8 @@ void IGraphicsWin::CloseWindow()
 {
   if (mPlugWnd)
   {
+    DestroyEditWindow();
+
     if (mDropTarget)
     {
       mDropTarget->Detach();
@@ -1617,7 +1622,9 @@ HMENU IGraphicsWin::CreateMenu(IPopupMenu& menu, long* pOffsetIdx)
     else
     {
       const char* str = pMenuItem->GetText();
-      int maxlen = strlen(str) + menu.GetPrefix() ? 50 : 0;
+      if (!str)
+        str = "";
+      int maxlen = static_cast<int>(strlen(str)) + (menu.GetPrefix() ? 50 : 0);
       WDL_String entryText(str);
 
       if (menu.GetPrefix())
@@ -1738,7 +1745,7 @@ IPopupMenu* IGraphicsWin::CreatePlatformPopupMenu(IPopupMenu& menu, const IRECT 
 
 void IGraphicsWin::CreatePlatformTextEntry(int paramIdx, const IText& text, const IRECT& bounds, int length, const char* str)
 {
-  if (mParamEditWnd)
+  if (!mPlugWnd || mParamEditWnd)
     return;
 
   DWORD editStyle;
@@ -1754,26 +1761,32 @@ void IGraphicsWin::CreatePlatformTextEntry(int paramIdx, const IText& text, cons
   const float scale = GetTotalScale();
   IRECT scaledBounds = bounds.GetScaled(scale);
 
-  mParamEditWnd = CreateWindowW(L"EDIT", UTF8AsUTF16(str).Get(), ES_AUTOHSCROLL /*only works for left aligned text*/ | WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VISIBLE | ES_MULTILINE | editStyle,
+  mParamEditWnd = CreateWindowW(L"EDIT", UTF8AsUTF16(str ? str : "").Get(), ES_AUTOHSCROLL /*only works for left aligned text*/ | WS_CHILD | WS_CLIPCHILDREN | WS_CLIPSIBLINGS | WS_VISIBLE | ES_MULTILINE | editStyle,
     scaledBounds.L, scaledBounds.T, scaledBounds.W()+1, scaledBounds.H()+1,
     mPlugWnd, (HMENU) PARAM_EDIT_ID, mHInstance, 0);
+
+  if (!mParamEditWnd)
+    return;
 
   StaticStorage<HFontHolder>::Accessor hfontStorage(sHFontCache);
 
   LOGFONTW lFont = { 0 };
   HFontHolder* hfontHolder = hfontStorage.Find(text.mFont);
-  GetObjectW(hfontHolder->mHFont, sizeof(LOGFONTW), &lFont);
-  lFont.lfHeight = text.mSize * scale;
-  mEditFont = CreateFontIndirectW(&lFont);
-
   assert(hfontHolder && "font not found - did you forget to load it?");
+  if (hfontHolder && hfontHolder->mHFont)
+  {
+    GetObjectW(hfontHolder->mHFont, sizeof(LOGFONTW), &lFont);
+    lFont.lfHeight = text.mSize * scale;
+    mEditFont = CreateFontIndirectW(&lFont);
+  }
 
   mEditParam = paramIdx > kNoParameter ? GetDelegate()->GetParam(paramIdx) : nullptr;
   mEditText = text;
   mEditRECT = bounds;
 
   SendMessageW(mParamEditWnd, EM_LIMITTEXT, (WPARAM) length, 0);
-  SendMessageW(mParamEditWnd, WM_SETFONT, (WPARAM) mEditFont, 0);
+  if (mEditFont)
+    SendMessageW(mParamEditWnd, WM_SETFONT, (WPARAM) mEditFont, 0);
   SendMessageW(mParamEditWnd, EM_SETSEL, 0, -1);
 
   if (text.mVAlign == EVAlign::Middle)
@@ -1796,27 +1809,26 @@ bool IGraphicsWin::RevealPathInExplorerOrFinder(WDL_String& path, bool select)
   
   if (path.GetLength())
   {
-    WCHAR winDir[IPLUG_WIN_MAX_WIDE_PATH];
-    UINT len = GetSystemDirectoryW(winDir, IPLUG_WIN_MAX_WIDE_PATH);
-
-    if (len && !(len > MAX_PATH - 2))
+    UTF8AsUTF16 pathWide(path);
+    const DWORD attrs = GetFileAttributesW(pathWide.Get());
+    if (attrs != INVALID_FILE_ATTRIBUTES)
     {
-      winDir[len]   = L'\\';
-      winDir[++len] = L'\0';
-      
-      WDL_String explorerParams;
-      
-      if (select)
-        explorerParams.Append("/select,");
-      
-      explorerParams.Append("\"");
-      explorerParams.Append(path.Get());
-      explorerParams.Append("\\\"");
-      
-      HINSTANCE result;
-      
-      if ((result=::ShellExecuteW(NULL, L"open", L"explorer.exe", UTF8AsUTF16(explorerParams).Get(), winDir, SW_SHOWNORMAL)) <= (HINSTANCE) 32)
-        success = true;
+      if (!select && (attrs & FILE_ATTRIBUTE_DIRECTORY))
+      {
+        success = ::ShellExecuteW(NULL, L"explore", pathWide.Get(), NULL, NULL, SW_SHOWNORMAL) > (HINSTANCE) 32;
+      }
+      else
+      {
+        const HRESULT comHr = ::CoInitializeEx(NULL, COINIT_APARTMENTTHREADED);
+        PIDLIST_ABSOLUTE pidl = ::ILCreateFromPathW(pathWide.Get());
+        if (pidl)
+        {
+          success = SUCCEEDED(::SHOpenFolderAndSelectItems(pidl, 0, nullptr, 0));
+          ::ILFree(pidl);
+        }
+        if (SUCCEEDED(comHr))
+          ::CoUninitialize();
+      }
     }
   }
   
@@ -1849,42 +1861,56 @@ void IGraphicsWin::PromptForFile(WDL_String& fileName, WDL_String& path, EFileAc
   ofn.nMaxFile = _MAX_PATH - 1;
   ofn.lpstrInitialDir = directoryWide.Get();
   ofn.Flags = OFN_PATHMUSTEXIST;
-    
+
+  std::vector<wchar_t> filterBuf;
+  std::wstring defExt;
   if (CStringHasContents(ext))
   {
-    wchar_t extStr[256];
-    wchar_t defExtStr[16];
-    int i, p, n = strlen(ext);
+    UTF8AsUTF16 extWide(ext);
+    const wchar_t* wExt = extWide.Get();
+    std::wstring pattern;
     bool separator = true;
-        
-    for (i = 0, p = 0; i < n; ++i)
+    bool firstTokenDone = false;
+
+    for (size_t i = 0; wExt && wExt[i] != L'\0'; ++i)
     {
-      if (separator)
+      if (wExt[i] == L' ')
       {
-        if (p)
-          extStr[p++] = ';';
-                
-        separator = false;
-        extStr[p++] = '*';
-        extStr[p++] = '.';
+        if (!separator)
+        {
+          separator = true;
+          firstTokenDone = true;
+        }
+        continue;
       }
 
-      if (ext[i] == ' ')
-        separator = true;
-      else
-        extStr[p++] = ext[i];
+      if (separator)
+      {
+        if (!pattern.empty())
+          pattern.push_back(L';');
+
+        pattern += L"*.";
+        separator = false;
+      }
+
+      pattern.push_back(wExt[i]);
+      if (!firstTokenDone)
+        defExt.push_back(wExt[i]);
     }
-    extStr[p++] = '\0';
-        
-    wcscpy(&extStr[p], extStr);
-    extStr[p + p] = '\0';
-    ofn.lpstrFilter = extStr;
-        
-    for (i = 0, p = 0; i < n && ext[i] != ' '; ++i)
-      defExtStr[p++] = ext[i];
-    
-    defExtStr[p++] = '\0';
-    ofn.lpstrDefExt = defExtStr;
+
+    if (!pattern.empty())
+    {
+      filterBuf.reserve(pattern.size() * 2 + 3);
+      filterBuf.insert(filterBuf.end(), pattern.begin(), pattern.end());
+      filterBuf.push_back(L'\0');
+      filterBuf.insert(filterBuf.end(), pattern.begin(), pattern.end());
+      filterBuf.push_back(L'\0');
+      filterBuf.push_back(L'\0');
+      ofn.lpstrFilter = filterBuf.data();
+    }
+
+    if (!defExt.empty())
+      ofn.lpstrDefExt = defExt.c_str();
   }
     
   bool rc = false;
@@ -1941,7 +1967,7 @@ void IGraphicsWin::PromptForDirectory(WDL_String& dir, IFileDialogCompletionHand
   bi.lpszTitle = L"Choose a Directory";
   
   // must call this if using BIF_USENEWUI
-  ::OleInitialize(NULL);
+  const HRESULT oleHr = ::OleInitialize(NULL);
   LPITEMIDLIST pIDL = ::SHBrowseForFolderW(&bi);
   
   if (pIDL != NULL)
@@ -1970,7 +1996,8 @@ void IGraphicsWin::PromptForDirectory(WDL_String& dir, IFileDialogCompletionHand
 
   ReleaseMouseCapture();
   
-  ::OleUninitialize();
+  if (SUCCEEDED(oleHr))
+    ::OleUninitialize();
 }
 
 static UINT_PTR CALLBACK CCHookProc(HWND hdlg, UINT uiMsg, WPARAM wParam, LPARAM lParam)
@@ -2028,7 +2055,17 @@ bool IGraphicsWin::PromptForColor(IColor& color, const char* prompt, IColorPicke
 
 bool IGraphicsWin::OpenURL(const char* url, const char* msgWindowTitle, const char* confirmMsg, const char* errMsgOnFailure)
 {
-  if (confirmMsg && MessageBoxW(mPlugWnd, UTF8AsUTF16(confirmMsg).Get(), UTF8AsUTF16(msgWindowTitle).Get(), MB_YESNO) != IDYES)
+  if (!url)
+    return false;
+
+  if (_strnicmp(url, "http://", 7) != 0 &&
+      _strnicmp(url, "https://", 8) != 0 &&
+      _strnicmp(url, "mailto:", 7) != 0)
+    return false;
+
+  const char* safeTitle = msgWindowTitle ? msgWindowTitle : "";
+
+  if (CStringHasContents(confirmMsg) && MessageBoxW(mPlugWnd, UTF8AsUTF16(confirmMsg).Get(), UTF8AsUTF16(safeTitle).Get(), MB_YESNO) != IDYES)
   {
     return false;
   }
@@ -2040,9 +2077,9 @@ bool IGraphicsWin::OpenURL(const char* url, const char* msgWindowTitle, const ch
       return true;
     }
   }
-  if (errMsgOnFailure)
+  if (CStringHasContents(errMsgOnFailure))
   {
-    MessageBoxW(mPlugWnd, UTF8AsUTF16(errMsgOnFailure).Get(), UTF8AsUTF16(msgWindowTitle).Get(), MB_OK);
+    MessageBoxW(mPlugWnd, UTF8AsUTF16(errMsgOnFailure).Get(), UTF8AsUTF16(safeTitle).Get(), MB_OK);
   }
   return false;
 }
@@ -2169,6 +2206,9 @@ bool IGraphicsWin::GetTextFromClipboard(WDL_String& str)
 
 bool IGraphicsWin::SetTextInClipboard(const char* str)
 {
+  if (!str)
+    str = "";
+
   if (!OpenClipboard(mMainWnd))
     return false;
 
@@ -2199,11 +2239,16 @@ bool IGraphicsWin::SetTextInClipboard(const char* str)
       GlobalUnlock(hglbCopy);
 
       // place the handle on the clipboard
-      result = SetClipboardData(CF_UNICODETEXT, hglbCopy);
+      result = SetClipboardData(CF_UNICODETEXT, hglbCopy) != nullptr;
 
       // free the handle if unsuccessful
       if (!result)
         GlobalFree(hglbCopy);
+    }
+    else
+    {
+      GlobalFree(hglbCopy);
+      result = false;
     }
   }
 
@@ -2214,6 +2259,9 @@ bool IGraphicsWin::SetTextInClipboard(const char* str)
 
 bool IGraphicsWin::SetFilePathInClipboard(const char* path)
 {
+  if (!path)
+    return false;
+
   if (!OpenClipboard(mMainWnd))
     return false;
 
@@ -2226,7 +2274,10 @@ bool IGraphicsWin::SetFilePathInClipboard(const char* path)
   HGLOBAL hGlobal = GlobalAlloc(GHND, sizeof(DROPFILES) + (sizeof(wchar_t) * (pathWide.GetLength() + 1)));
 
   if (!hGlobal)
+  {
+    CloseClipboard();
     return false;
+  }
 
   DROPFILES* pDropFiles = (DROPFILES*) GlobalLock(hGlobal);
   bool result = false;
@@ -2244,7 +2295,7 @@ bool IGraphicsWin::SetFilePathInClipboard(const char* path)
 
     GlobalUnlock(hGlobal);
 
-    result = SetClipboardData(CF_HDROP, hGlobal);
+    result = SetClipboardData(CF_HDROP, hGlobal) != nullptr;
   }
 
   // free the handle if unsuccessful
@@ -2257,22 +2308,26 @@ bool IGraphicsWin::SetFilePathInClipboard(const char* path)
 
 bool IGraphicsWin::InitiateExternalFileDragDrop(const char* path, const IRECT& /*iconBounds*/)
 {
+  if (!path)
+    return false;
+
   using namespace DragAndDropHelpers;
-  OleInitialize(nullptr);
+  const HRESULT oleHr = OleInitialize(nullptr);
   
   FORMATETC format = { CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL };
   
   DataObject* dataObj = new DataObject(&format, path);
   DropSource* dropSource = new DropSource();
   
-  DWORD dropEffect;
+  DWORD dropEffect = DROPEFFECT_NONE;
   HRESULT ret = DoDragDrop(dataObj, dropSource, DROPEFFECT_COPY, &dropEffect);
   bool success = SUCCEEDED(ret);
   
   dataObj->Release();
   dropSource->Release();
   
-  OleUninitialize();
+  if (SUCCEEDED(oleHr))
+    OleUninitialize();
   
   ReleaseMouseCapture();
 
@@ -2281,9 +2336,15 @@ bool IGraphicsWin::InitiateExternalFileDragDrop(const char* path, const IRECT& /
 
 static HFONT GetHFont(const char* fontName, int weight, bool italic, bool underline, DWORD quality = DEFAULT_QUALITY, bool enumerate = false)
 {
+  if (!fontName)
+    return nullptr;
+
   HDC hdc = GetDC(NULL);
+  if (!hdc)
+    return nullptr;
+
   HFONT font = nullptr;
-  LOGFONTW lFont;
+  LOGFONTW lFont = { 0 };
 
   lFont.lfHeight = 0;
   lFont.lfWidth = 0;
@@ -2299,7 +2360,8 @@ static HFONT GetHFont(const char* fontName, int weight, bool italic, bool underl
   lFont.lfQuality = quality;
   lFont.lfPitchAndFamily = DEFAULT_PITCH;
 
-  wcsncpy(lFont.lfFaceName, UTF8AsUTF16(fontName).Get(), LF_FACESIZE);
+  wcsncpy(lFont.lfFaceName, UTF8AsUTF16(fontName).Get(), LF_FACESIZE - 1);
+  lFont.lfFaceName[LF_FACESIZE - 1] = L'\0';
 
   auto enumProc = [](const LOGFONTW* pLFont, const TEXTMETRICW* pTextMetric, DWORD FontType, LPARAM lParam)
   {
@@ -2313,12 +2375,13 @@ static HFONT GetHFont(const char* fontName, int weight, bool italic, bool underl
   {
     wchar_t selectedFontName[64] = {'\0'};
 
-    SelectFont(hdc, font);
+    HGDIOBJ oldFont = SelectObject(hdc, font);
     GetTextFaceW(hdc, 64, selectedFontName);
+    SelectObject(hdc, oldFont);
     if (strcmp(UTF16AsUTF8(selectedFontName).Get(), fontName))
     {
       DeleteObject(font);
-      return nullptr;
+      font = nullptr;
     }
   }
 
@@ -2344,18 +2407,25 @@ PlatformFontPtr IGraphicsWin::LoadPlatformFont(const char* fontID, const char* f
   {
     case kAbsolutePath:
     {
-      HANDLE file = CreateFileW(UTF8AsUTF16(fullPath).Get(), GENERIC_READ, 0, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+      HANDLE file = CreateFileW(UTF8AsUTF16(fullPath).Get(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
       PlatformFontPtr ret = nullptr;
-      if (file)
+      if (file != INVALID_HANDLE_VALUE)
       {
-        HANDLE mapping = CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL);
-        if (mapping)
+        const DWORD fileSize = GetFileSize(file, nullptr);
+        if (fileSize != INVALID_FILE_SIZE && fileSize > 0)
         {
-          resSize = (int) GetFileSize(file, nullptr);
-          pFontMem = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
-          ret = LoadPlatformFont(fontID, pFontMem, resSize);
-          UnmapViewOfFile(pFontMem);
-          CloseHandle(mapping);
+          HANDLE mapping = CreateFileMappingW(file, NULL, PAGE_READONLY, 0, 0, NULL);
+          if (mapping)
+          {
+            resSize = static_cast<int>(fileSize);
+            pFontMem = MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 0);
+            if (pFontMem)
+            {
+              ret = LoadPlatformFont(fontID, pFontMem, resSize);
+              UnmapViewOfFile(pFontMem);
+            }
+            CloseHandle(mapping);
+          }
         }
         CloseHandle(file);
       }
@@ -2433,19 +2503,21 @@ DWORD WINAPI VBlankRun(LPVOID lpParam)
 
 void IGraphicsWin::StartVBlankThread(HWND hWnd)
 {
+  StopVBlankThread();
   mVBlankWindow = hWnd;
-  mVBlankShutdown = false;
+  mVBlankShutdown.store(false);
   DWORD threadId = 0;
   mVBlankThread = ::CreateThread(NULL, 0, VBlankRun, this, 0, &threadId);
 }
 
 void IGraphicsWin::StopVBlankThread()
 {
-  if (mVBlankThread != INVALID_HANDLE_VALUE)
+  if (mVBlankThread != nullptr && mVBlankThread != INVALID_HANDLE_VALUE)
   {
-    mVBlankShutdown = true;
-    ::WaitForSingleObject(mVBlankThread, 10000);
-    mVBlankThread = INVALID_HANDLE_VALUE;
+    mVBlankShutdown.store(true);
+    ::WaitForSingleObject(mVBlankThread, INFINITE);
+    ::CloseHandle(mVBlankThread);
+    mVBlankThread = nullptr;
     mVBlankWindow = 0;
   }
 }
@@ -2522,7 +2594,7 @@ DWORD IGraphicsWin::OnVBlankRun()
   // installs.
   if (!pOpen || !pClose || !pWait)
   {
-    while (mVBlankShutdown == false)
+    while (!mVBlankShutdown.load())
     {
       Sleep(rateMS);
       VBlankNotify();
@@ -2536,33 +2608,40 @@ DWORD IGraphicsWin::OnVBlankRun()
     DWORD adapterLastFailTime = 0;
     _D3DKMT_WAITFORVERTICALBLANKEVENT we = { 0 };
 
-    while (mVBlankShutdown == false)
+    while (!mVBlankShutdown.load())
     {
       if (!adapterIsOpen)
       {
         // reacquire the adapter (at most once a second).
-        if (adapterLastFailTime < ::GetTickCount() - 1000)
+        if (adapterLastFailTime == 0 || (::GetTickCount() - adapterLastFailTime) >= 1000)
         {
           // try to get adapter
           D3DKMT_OPENADAPTERFROMHDC openAdapterData = { 0 };
           HDC hDC = GetDC(mVBlankWindow);
-          openAdapterData.hDc = hDC;
-          NTSTATUS status = (*pOpen)(&openAdapterData);
-          if (status == S_OK)
+          if (hDC)
           {
-            // success, setup wait request parameters.
-            adapterLastFailTime = 0;
-            adapterIsOpen = true;
-            we.hAdapter = openAdapterData.hAdapter;
-            we.hDevice = 0;
-            we.VidPnSourceId = openAdapterData.VidPnSourceId;
+            openAdapterData.hDc = hDC;
+            NTSTATUS status = (*pOpen)(&openAdapterData);
+            if (status == S_OK)
+            {
+              // success, setup wait request parameters.
+              adapterLastFailTime = 0;
+              adapterIsOpen = true;
+              we.hAdapter = openAdapterData.hAdapter;
+              we.hDevice = 0;
+              we.VidPnSourceId = openAdapterData.VidPnSourceId;
+            }
+            else
+            {
+              // failed
+              adapterLastFailTime = ::GetTickCount();
+            }
+            ReleaseDC(mVBlankWindow, hDC);
           }
           else
           {
-            // failed
             adapterLastFailTime = ::GetTickCount();
           }
-          DeleteDC(hDC);
         }
       }
 
@@ -2612,8 +2691,8 @@ DWORD IGraphicsWin::OnVBlankRun()
 
 void IGraphicsWin::VBlankNotify()
 {
-  mVBlankCount++;
-  ::PostMessageW(mVBlankWindow, WM_VBLANK, mVBlankCount, 0);
+  const DWORD count = ++mVBlankCount;
+  ::PostMessageW(mVBlankWindow, WM_VBLANK, count, 0);
 }
 
 #ifndef NO_IGRAPHICS

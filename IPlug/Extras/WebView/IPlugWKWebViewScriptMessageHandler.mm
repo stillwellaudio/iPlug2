@@ -48,6 +48,11 @@ using namespace iplug;
   return self;
 }
 
+- (void)detach
+{
+  mIWebView = nullptr;
+}
+
 - (void)dealloc
 {
   mIWebView = nullptr;
@@ -55,12 +60,18 @@ using namespace iplug;
 
 - (void) userContentController:(WKUserContentController*) userContentController didReceiveScriptMessage:(WKScriptMessage*) message
 {
+  if (!mIWebView)
+    return;
   if ([[message name] isEqualToString:@"callback"])
   {
-    NSDictionary* dict = (NSDictionary*) message.body;
-    NSData* data = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
+    if (![NSJSONSerialization isValidJSONObject:message.body])
+      return;
+    NSData* data = [NSJSONSerialization dataWithJSONObject:message.body options:NSJSONWritingPrettyPrinted error:nil];
+    if (!data)
+      return;
     NSString* jsonString = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding];
-    mIWebView->OnMessageFromWebView([jsonString UTF8String]);
+    if (jsonString)
+      mIWebView->OnMessageFromWebView([jsonString UTF8String]);
   }
 }
 
@@ -72,29 +83,41 @@ using namespace iplug;
 }
 
 - (void) webView:(WKWebView *)webView startURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask  API_AVAILABLE(macos(10.13)){
+  if (!mIWebView)
+  {
+    [urlSchemeTask didFinish];
+    return;
+  }
 
   NSString* customUrlScheme = [NSString stringWithUTF8String:mIWebView->GetCustomUrlScheme()];
-  const BOOL useCustomUrlScheme = [customUrlScheme length];
+  const BOOL useCustomUrlScheme = [customUrlScheme length] > 0;
+  NSURL* customFileURL = urlSchemeTask.request.URL;
   
-  NSString* urlScheme = @"file:";
-  
-  if (useCustomUrlScheme)
+  if (useCustomUrlScheme && customFileURL.scheme &&
+      [customFileURL.scheme caseInsensitiveCompare:customUrlScheme] == NSOrderedSame)
   {
-    urlScheme = [urlScheme stringByReplacingOccurrencesOfString:@"file" withString:customUrlScheme];
-  }
-  
-  if (useCustomUrlScheme && [urlSchemeTask.request.URL.absoluteString containsString: urlScheme])
-  {
-    NSURL* customFileURL = urlSchemeTask.request.URL;
     NSURL* fileURL = [self changeURLScheme:customFileURL toScheme:@"file"];
     NSHTTPURLResponse* response = NULL;
-    
-    if ([[NSFileManager defaultManager] fileExistsAtPath:fileURL.path])
+
+    WDL_String webRootStr;
+    mIWebView->GetWebRoot(webRootStr);
+    NSString* webRootPath = webRootStr.GetLength() > 0
+      ? [[[[NSURL fileURLWithPath:[NSString stringWithUTF8String:webRootStr.Get()]] URLByResolvingSymlinksInPath] path] stringByStandardizingPath]
+      : nil;
+    NSString* resolvedPath = (fileURL && fileURL.path)
+      ? [[[fileURL URLByResolvingSymlinksInPath] path] stringByStandardizingPath]
+      : nil;
+
+    const BOOL insideWebRoot = webRootPath && resolvedPath &&
+      ([resolvedPath isEqualToString:webRootPath] ||
+       [resolvedPath hasPrefix:[webRootPath hasSuffix:@"/"] ? webRootPath : [webRootPath stringByAppendingString:@"/"]]);
+
+    if (insideWebRoot && [[NSFileManager defaultManager] fileExistsAtPath:resolvedPath])
     {
-      NSData* data = [[NSData alloc] initWithContentsOfURL:fileURL];
+      NSData* data = [[NSData alloc] initWithContentsOfFile:resolvedPath];
       NSString* contentLengthStr = [[NSString alloc] initWithFormat:@"%lu", [data length]];
       NSString* contentTypeStr = @"text/plain";
-      NSString* extStr = [[fileURL path] pathExtension];
+      NSString* extStr = [[resolvedPath pathExtension] lowercaseString];
       if ([extStr isEqualToString:@"html"]) contentTypeStr = @"text/html";
       else if ([extStr isEqualToString:@"css"]) contentTypeStr = @"text/css";
       else if ([extStr isEqualToString:@"js"]) contentTypeStr = @"text/javascript";
@@ -110,7 +133,7 @@ using namespace iplug;
     }
     else
     {
-      response = [[NSHTTPURLResponse alloc] initWithURL:customFileURL statusCode:404 HTTPVersion:@"HTTP/1.1" headerFields:nil];
+      response = [[NSHTTPURLResponse alloc] initWithURL:customFileURL statusCode:insideWebRoot ? 404 : 403 HTTPVersion:@"HTTP/1.1" headerFields:nil];
       [urlSchemeTask didReceiveResponse:response];
     }
     [urlSchemeTask didFinish];

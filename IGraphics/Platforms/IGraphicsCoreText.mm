@@ -17,13 +17,20 @@ using namespace igraphics;
 IFontDataPtr CoreTextFont::GetFontData()
 {
   CFLocal<CFDataRef> rawData(CGDataProviderCopyData(mProvider));
+  if (!rawData.Get())
+    return IFontDataPtr(new IFontData());
+
   const UInt8* bytes = CFDataGetBytePtr(rawData.Get());
+  const int length = static_cast<int>(CFDataGetLength(rawData.Get()));
+  if (!bytes || length <= 0)
+    return IFontDataPtr(new IFontData());
+
   int faceIdx = 0;
     
   if (mStyleString.GetLength())
-      faceIdx = GetFaceIdx(bytes, static_cast<int>(CFDataGetLength(rawData.Get())), mStyleString.Get());
+      faceIdx = GetFaceIdx(bytes, length, mStyleString.Get());
     
-  IFontDataPtr fontData(new IFontData(bytes, static_cast<int>(CFDataGetLength(rawData.Get())), faceIdx));
+  IFontDataPtr fontData(new IFontData(bytes, length, faceIdx));
   
   return fontData;
 }
@@ -51,7 +58,13 @@ PlatformFontPtr CoreTextHelpers::LoadPlatformFont(const char* fontID, const char
     return nullptr;
   
   CFLocal<CGFontRef> cgFont(CGFontCreateWithDataProvider(provider.Get()));
+  if (!cgFont.Get())
+    return nullptr;
+
   CFLocal<CTFontRef> ctFont(CTFontCreateWithGraphicsFont(cgFont.Get(), 0.f, NULL, NULL));
+  if (!ctFont.Get())
+    return nullptr;
+
   CFLocal<CTFontDescriptorRef> descriptor(CTFontCopyFontDescriptor(ctFont.Get()));
   
   if (!descriptor.Get())
@@ -72,8 +85,10 @@ PlatformFontPtr CoreTextHelpers::LoadPlatformFont(const char* fontID, const char
   CFLocal<CTFontDescriptorRef> descriptor(CTFontDescriptorCreateWithAttributes(dictionary.Get()));
   CFLocal<CFSetRef> keysAsSet(CFSetCreate(NULL, (const void**)&keys, 2, &kCFTypeSetCallBacks));
   CFLocal<CFArrayRef> matched(CTFontDescriptorCreateMatchingFontDescriptors(descriptor.Get(), keysAsSet.Get()));
+  if (!matched.Get())
+    return nullptr;
   
-  for (int i = 0; i < CFArrayGetCount(matched.Get()); i++)
+  for (CFIndex i = 0; i < CFArrayGetCount(matched.Get()); i++)
   {
     // Loop until we get a font which provides data
     
@@ -99,16 +114,28 @@ void releaseFontData(void* info, const void* data, size_t size)
 
 PlatformFontPtr CoreTextHelpers::LoadPlatformFont(const char* fontID, void* pData, int dataSize)
 {
+  if (!pData || dataSize <= 0)
+    return nullptr;
+
   uint8_t* dataCopy = new uint8_t[dataSize];
   memcpy((void*)dataCopy, pData, dataSize);
 
   CFLocal<CGDataProviderRef> provider(CGDataProviderCreateWithData(nullptr, dataCopy, (size_t)dataSize, &releaseFontData));
   
   if (!provider.Get())
+  {
+    delete[] dataCopy;
     return nullptr;
+  }
   
   CFLocal<CGFontRef> cgFont(CGFontCreateWithDataProvider(provider.Get()));
+  if (!cgFont.Get())
+    return nullptr;
+
   CFLocal<CTFontRef> ctFont(CTFontCreateWithGraphicsFont(cgFont.Get(), 0.f, NULL, NULL));
+  if (!ctFont.Get())
+    return nullptr;
+
   CFLocal<CTFontDescriptorRef> descriptor(CTFontCopyFontDescriptor(ctFont.Get()));
   
   if (!descriptor.Get())

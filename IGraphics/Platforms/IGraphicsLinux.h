@@ -255,6 +255,7 @@ private:
 
   bool StartTimer();
   void StopTimer();
+  void CloseWindowNow();
 
   std::unique_ptr<Timer> mMainLoopTimer;
 };

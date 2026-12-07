@@ -11,6 +11,7 @@
 #pragma once
 
 #include <CoreGraphics/CoreGraphics.h>
+#include <memory>
 
 #include "IGraphics_select.h"
 #include "IGraphicsCoreText.h"
@@ -95,6 +96,7 @@ private:
   void StoreCursorPosition();
   
   void* mView = nullptr;
+  std::shared_ptr<bool> mAlive;
   CGPoint mCursorLockPosition;
   WDL_String mBundleID, mAppGroupID;
 };

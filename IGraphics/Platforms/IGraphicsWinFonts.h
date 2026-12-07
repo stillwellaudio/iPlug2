@@ -51,10 +51,22 @@ struct HFontHolder
 {
   HFontHolder(HFONT hfont) : mHFont(nullptr)
   {
-    LOGFONTW lFont = { 0 };
-    GetObjectW(hfont, sizeof(LOGFONTW), &lFont);
-    mHFont = CreateFontIndirectW(&lFont);
+    if (hfont)
+    {
+      LOGFONTW lFont = { 0 };
+      if (GetObjectW(hfont, sizeof(LOGFONTW), &lFont))
+        mHFont = CreateFontIndirectW(&lFont);
+    }
   }
+
+  ~HFontHolder()
+  {
+    if (mHFont)
+      DeleteObject(mHFont);
+  }
+
+  HFontHolder(const HFontHolder&) = delete;
+  HFontHolder& operator=(const HFontHolder&) = delete;
   
   HFONT mHFont;
 };
@@ -78,7 +90,7 @@ public:
       
     if (hdc != NULL)
     {
-      SelectObject(hdc, mFont);
+      HGDIOBJ oldObj = SelectObject(hdc, mFont);
       const size_t size = ::GetFontData(hdc, 0, 0, NULL, 0);
 
       if (size != GDI_ERROR)
@@ -94,7 +106,8 @@ public:
             fontData->SetFaceIdx(GetFaceIdx(fontData->Get(), fontData->GetSize(), mStyleName.Get()));
         }
       }
-        
+
+      SelectObject(hdc, oldObj);
       DeleteDC(hdc);
     }
 

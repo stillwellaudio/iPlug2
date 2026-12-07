@@ -55,6 +55,9 @@ public:
   /** Get the canvas element for this instance */
   val GetCanvas() const { return mCanvas; }
 
+  /** Get the root node (Document or ShadowRoot) for this instance */
+  val GetRootNode() const { return mRootNode; }
+
   /** Check if this instance is running inside Shadow DOM */
   bool IsInShadowDOM() const { return mInShadowDOM; }
 

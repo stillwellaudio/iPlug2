@@ -12,6 +12,8 @@
 #include <windows.h>
 #endif
 
+#include <algorithm>
+#include <cstddef>
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
@@ -75,17 +77,23 @@ OscMessageRead::OscMessageRead(char* buf, int len)
         {
           if (*t == 'i')
           {
+            if (len - n < (int)sizeof(int)) return;
             OSC_MAKEINTMEM4BE(buf+n);
             n += sizeof(int);
           }
           else if (*t == 'f')
           {
+            if (len - n < (int)sizeof(float)) return;
             OSC_MAKEINTMEM4BE(buf+n);
             n += sizeof(float);
           }
           else if (*t == 's')
           {
-            n += pad4(_strlen(buf+n, len-n));
+            const int slen = _strlen(buf+n, len-n);
+            if (slen >= len - n) return;
+            const int padded = pad4(slen);
+            if (padded > len - n) return;
+            n += padded;
           }
           else
           {
@@ -222,43 +230,67 @@ const char* OscMessageRead::PopStringArg(bool peek)
 
 void OscMessageRead::DebugDump(const char* label, char* dump, int dumplen) 
 {
-  // dump message even if it is invalid
+  if (!dump || dumplen <= 0)
+    return;
   if (!label) label="";
-  strcpy(dump, label);
-  strcat(dump, m_msg_ptr);
+  dump[0] = '\0';
 
-  int n=pad4((int) strlen(m_msg_ptr));
+  if (!m_msgok || !m_msg_ptr)
+  {
+    snprintf(dump, static_cast<size_t>(dumplen), "%s(invalid OSC message)", label);
+    return;
+  }
 
-  const char* t=m_msg_ptr+n;
-  if (*t == ',')
-  {    
-    snprintf(dump+strlen(dump), MAX_OSC_MSG_LEN, " [%s]", t+1);
+  size_t used = 0;
+  auto appendFmt = [&](const char* fmt, auto... args) {
+    if (used >= static_cast<size_t>(dumplen) - 1)
+      return;
+    const int written = snprintf(dump + used, static_cast<size_t>(dumplen) - used, fmt, args...);
+    if (written > 0)
+      used = std::min(used + static_cast<size_t>(written), static_cast<size_t>(dumplen) - 1);
+  };
 
-    n += pad4((int) strlen(t));
+  appendFmt("%s%s", label, m_msg_ptr);
 
-    const char* a=m_msg_ptr+n;
-    while (*t++)
-    {  
-      if (*t == 'i')
+  if (m_type_ptr && m_type_ptr < m_type_end)
+  {
+    appendFmt(" [%s]", m_type_ptr);
+
+    const char* t = m_type_ptr;
+    const char* a = m_arg_ptr;
+    while (t < m_type_end && *t && a < m_arg_end)
+    {
+      if (*t == 'i' && m_arg_end - a >= (ptrdiff_t)sizeof(int))
       {
-        snprintf(dump+strlen(dump), MAX_OSC_MSG_LEN, " %d", *(int*)a);
+        int iv = 0;
+        memcpy(&iv, a, sizeof(int));
+        appendFmt(" %d", iv);
         a += sizeof(int);
       }
-      else if (*t == 'f')
+      else if (*t == 'f' && m_arg_end - a >= (ptrdiff_t)sizeof(float))
       {
-        snprintf(dump+strlen(dump), MAX_OSC_MSG_LEN, " %f", *(float*)a);
+        float fv = 0.f;
+        memcpy(&fv, a, sizeof(float));
+        appendFmt(" %f", fv);
         a += sizeof(float);
       }
       else if (*t == 's')
       {
-        snprintf(dump + (int) strlen(dump), MAX_OSC_MSG_LEN, " \"%s\"", a);
-        a += pad4((int) strlen(a));
+        const int slen = _strlen(a, (int)(m_arg_end - a));
+        if (slen >= (int)(m_arg_end - a))
+          break;
+        appendFmt(" \"%s\"", a);
+        const int padded = pad4(slen);
+        if (padded > (int)(m_arg_end - a))
+          break;
+        a += padded;
       }
       else
       {
-        snprintf(dump+strlen(dump), MAX_OSC_MSG_LEN, " %c:(unknown argument type)", *t);
+        appendFmt(" %c:(unknown argument type)", *t);
         break;
       }
+      ++t;
     }
   }
 }
@@ -295,7 +327,7 @@ bool OscMessageWrite::PushInt(int val)
 
 bool OscMessageWrite::PushIntArg(int val)
 {
-  if (m_type_ptr+1 > m_types+sizeof(m_types)) return false;
+  if (m_type_ptr+1 >= m_types+sizeof(m_types)) return false;
   if (m_arg_ptr+sizeof(int) > m_args+sizeof(m_args)) return false;
 
   *m_type_ptr++='i'; 
@@ -310,7 +342,7 @@ bool OscMessageWrite::PushIntArg(int val)
 
 bool OscMessageWrite::PushFloatArg(float val)
 {
-  if (m_type_ptr+1 > m_types+sizeof(m_types)) return false;
+  if (m_type_ptr+1 >= m_types+sizeof(m_types)) return false;
   if (m_arg_ptr+sizeof(float) > m_args+sizeof(m_args)) return false;
 
   *m_type_ptr++='f';
@@ -325,10 +357,11 @@ bool OscMessageWrite::PushFloatArg(float val)
 
 bool OscMessageWrite::PushStringArg(const char* val)
 {
+  if (!val) return false;
   int len=(int) strlen(val);
   int padlen=pad4(len);
 
-  if (m_type_ptr+1 > m_types+sizeof(m_types)) return false;
+  if (m_type_ptr+1 >= m_types+sizeof(m_types)) return false;
   if (m_arg_ptr+padlen > m_args+sizeof(m_args)) return false;
 
   *m_type_ptr++='s';

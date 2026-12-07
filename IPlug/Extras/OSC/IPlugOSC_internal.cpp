@@ -254,25 +254,26 @@ void OSCInterface::ProcessOSC()
 
     int pos = 0;
     const int endpos = tmp.GetSize();
-    while (pos < endpos + 1 - sizeof(incomingEvent))
+    while (endpos >= (int)sizeof(incomingEvent) && pos <= endpos - (int)sizeof(incomingEvent))
     {
       incomingEvent* evt = (incomingEvent*)((char*)tmp.Get() + pos);
+      if (evt->sz < 0 || evt->sz > endpos - pos) break;
 
       const int this_sz = ((sizeof(incomingEvent) + (evt->sz - 3)) + 7) & ~7;
 
-      if (pos + this_sz > endpos) break;
+      if (this_sz <= 0 || this_sz > endpos - pos) break;
       pos += this_sz;
 
       int rd_pos = 0;
       int rd_sz = evt->sz;
-      if (evt->sz > 20 && !strcmp((char*)evt->msg, "#bundle"))
+      if (evt->sz > 20 && !strncmp((char*)evt->msg, "#bundle", 8))
       {
-        rd_sz = *(int*)(evt->msg + 16);
+        memcpy(&rd_sz, evt->msg + 16, sizeof(rd_sz));
         OSC_MAKEINTMEM4BE(&rd_sz);
         rd_pos += 20;
       }
 
-      while (rd_pos + rd_sz <= evt->sz && rd_sz >= 0)
+      while (rd_sz >= 0 && rd_pos >= 0 && rd_pos <= evt->sz && rd_sz <= evt->sz - rd_pos)
       {
         OscMessageRead rmsg((char*)evt->msg + rd_pos, rd_sz);
 
@@ -280,10 +281,11 @@ void OSCInterface::ProcessOSC()
         if (mstr && *mstr)
           OnOSCMessage(rmsg);
 
+        if (evt->sz - rd_pos - rd_sz < 4) break;
         rd_pos += rd_sz + 4;
         if (rd_pos >= evt->sz) break;
 
-        rd_sz = *(int*)(evt->msg + rd_pos - 4);
+        memcpy(&rd_sz, evt->msg + rd_pos - 4, sizeof(rd_sz));
         OSC_MAKEINTMEM4BE(&rd_sz);
       }
     }

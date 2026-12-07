@@ -28,7 +28,10 @@ public:
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID refiid, void** resultHandle) override 
   {
-    if (refiid == IID_IDropSource)
+    if (!resultHandle)
+      return E_POINTER;
+
+    if (refiid == IID_IDropSource || refiid == IID_IUnknown)
     {
       *resultHandle = this;
       AddRef();
@@ -38,16 +41,16 @@ public:
     return E_NOINTERFACE;
   }
 
-  ULONG STDMETHODCALLTYPE AddRef () override { return ++mRefCount; }
+  ULONG STDMETHODCALLTYPE AddRef () override { return static_cast<ULONG>(InterlockedIncrement(&mRefCount)); }
   ULONG STDMETHODCALLTYPE Release() override 
   {
-    int refCount = --mRefCount;
+    LONG refCount = InterlockedDecrement(&mRefCount);
     assert(refCount >= 0);
-    if (refCount <= 0) 
+    if (refCount <= 0)
     {
       delete this;
     }
-    return refCount;
+    return static_cast<ULONG>(refCount > 0 ? refCount : 0);
   }
 
   // IDropSource methods
@@ -71,18 +74,19 @@ public:
     return DRAGDROP_S_USEDEFAULTCURSORS;
   }
 private:
-  int mRefCount = 1;
+  LONG mRefCount = 1;
 };
 
 static void deepFormatCopy(FORMATETC& dest, const FORMATETC& source) 
 {
   dest = source;
-  if (source.ptd != nullptr) 
+  dest.ptd = nullptr;
+  if (source.ptd != nullptr && source.ptd->tdSize >= sizeof(DVTARGETDEVICE))
   {
-    dest.ptd = (DVTARGETDEVICE*) CoTaskMemAlloc (sizeof (DVTARGETDEVICE));
+    dest.ptd = (DVTARGETDEVICE*) CoTaskMemAlloc(source.ptd->tdSize);
     if (dest.ptd != nullptr) 
     {
-      *(dest.ptd) = *(source.ptd);
+      memcpy(dest.ptd, source.ptd, source.ptd->tdSize);
     }
   }
 }
@@ -90,23 +94,37 @@ static void deepFormatCopy(FORMATETC& dest, const FORMATETC& source)
 // Enum class, seems necessary for some reason
 struct EnumFORMATETC final : public IEnumFORMATETC
 {
-  EnumFORMATETC (const FORMATETC* f) : mFormatPtr (f) {}
-  ~EnumFORMATETC() {}
-
-  ULONG STDMETHODCALLTYPE AddRef(void) { return ++mRefCount; }
-  ULONG STDMETHODCALLTYPE Release(void) 
+  EnumFORMATETC(const FORMATETC* f)
   {
-    int refCount = --mRefCount;
-    assert(refCount >= 0);
-    if(refCount <= 0) {
-      delete this;
-    }
-    return refCount;
+    memset(&mFormat, 0, sizeof(mFormat));
+    if (f)
+      deepFormatCopy(mFormat, *f);
   }
 
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID refiid, void **resultHandle) 
+  ~EnumFORMATETC()
   {
-    if (refiid == IID_IEnumFORMATETC) 
+    if (mFormat.ptd)
+      CoTaskMemFree(mFormat.ptd);
+  }
+
+  ULONG STDMETHODCALLTYPE AddRef(void) override { return static_cast<ULONG>(InterlockedIncrement(&mRefCount)); }
+  ULONG STDMETHODCALLTYPE Release(void) override
+  {
+    LONG refCount = InterlockedDecrement(&mRefCount);
+    assert(refCount >= 0);
+    if (refCount <= 0)
+    {
+      delete this;
+    }
+    return static_cast<ULONG>(refCount > 0 ? refCount : 0);
+  }
+
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID refiid, void **resultHandle) override
+  {
+    if (!resultHandle)
+      return E_POINTER;
+
+    if (refiid == IID_IEnumFORMATETC || refiid == IID_IUnknown)
     {
       AddRef();
       *resultHandle = this;
@@ -122,7 +140,7 @@ struct EnumFORMATETC final : public IEnumFORMATETC
     {
       return E_POINTER;
     }
-    EnumFORMATETC* copyObj = new EnumFORMATETC(mFormatPtr);
+    EnumFORMATETC* copyObj = new EnumFORMATETC(&mFormat);
     copyObj->mCounter = mCounter;
     *resultHandle = copyObj;
     return S_OK;
@@ -141,7 +159,7 @@ struct EnumFORMATETC final : public IEnumFORMATETC
 
     if (mCounter == 0 && celt > 0 && pFormat != nullptr) 
     {
-      deepFormatCopy(pFormat[0], *mFormatPtr);
+      deepFormatCopy(pFormat[0], mFormat);
       mCounter++;
       if (pceltFetched != nullptr) 
       {
@@ -154,11 +172,15 @@ struct EnumFORMATETC final : public IEnumFORMATETC
 
   HRESULT STDMETHODCALLTYPE Skip (ULONG celt) override
   {
-    if (mCounter + (int) celt >= 1) 
+    if (celt == 0)
+      return S_OK;
+
+    if (mCounter >= 1 || celt > static_cast<ULONG>(1 - mCounter))
     {
+      mCounter = 1;
       return S_FALSE;
     }
-    mCounter += (int) celt;
+    mCounter += static_cast<int>(celt);
     return S_OK;
   }
 
@@ -169,8 +191,8 @@ struct EnumFORMATETC final : public IEnumFORMATETC
   }
 
 private:
-  int mRefCount = 1;
-  const FORMATETC* const mFormatPtr;
+  LONG mRefCount = 1;
+  FORMATETC mFormat;
   int mCounter = 0;
 };
 
@@ -178,18 +200,26 @@ private:
 class DataObject : public IDataObject 
 {
 public:
-  DataObject(const FORMATETC* f, const char *filePath) : mFormatPtr (f) 
+  DataObject(const FORMATETC* f, const char *filePath)
   {
-    mFilePath = filePath;
+    memset(&mFormat, 0, sizeof(mFormat));
+    if (f)
+      deepFormatCopy(mFormat, *f);
+    mFilePath = filePath ? filePath : "";
   }
   
   virtual ~DataObject() 
   {
     assert(mRefCount == 0);
+    if (mFormat.ptd)
+      CoTaskMemFree(mFormat.ptd);
   }
   
-  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID refiid, void **resultHandle) 
+  HRESULT STDMETHODCALLTYPE QueryInterface(REFIID refiid, void **resultHandle) override
   {
+    if (!resultHandle)
+      return E_POINTER;
+
     if (refiid == IID_IDataObject || refiid == IID_IUnknown) 
     { // note: it seems that IUnknown must be supported here, don't know why
       AddRef();
@@ -200,16 +230,16 @@ public:
     return E_NOINTERFACE;
   }
 
-  ULONG STDMETHODCALLTYPE AddRef() { return ++mRefCount; }
-  ULONG STDMETHODCALLTYPE Release() 
+  ULONG STDMETHODCALLTYPE AddRef() override { return static_cast<ULONG>(InterlockedIncrement(&mRefCount)); }
+  ULONG STDMETHODCALLTYPE Release() override
   {
-    int refCount = --mRefCount;
-    assert(mRefCount>=0);
-    if (mRefCount<=0) 
+    LONG refCount = InterlockedDecrement(&mRefCount);
+    assert(refCount >= 0);
+    if (refCount <= 0)
     {
       delete this;
     }
-    return refCount;
+    return static_cast<ULONG>(refCount > 0 ? refCount : 0);
   }
 
   bool acceptFormat(FORMATETC *f) 
@@ -217,9 +247,9 @@ public:
     return (f->dwAspect & DVASPECT_CONTENT) && (f->tymed & TYMED_HGLOBAL) && (f->cfFormat == CF_HDROP);
   }
   
-  HRESULT STDMETHODCALLTYPE GetData(FORMATETC *pFormat, STGMEDIUM *pMedium) 
+  HRESULT STDMETHODCALLTYPE GetData(FORMATETC *pFormat, STGMEDIUM *pMedium) override
   {
-    if (pFormat == nullptr) 
+    if (pFormat == nullptr || pMedium == nullptr)
     {
       return E_INVALIDARG;
     }
@@ -236,14 +266,15 @@ public:
     if (!hGlobal) 
     {
       DBGMSG("DataObject::GetData ERROR: GlobalAlloc returned null, aborting.\n");
-      return false;
+      return E_OUTOFMEMORY;
     }
 
     DROPFILES* pDropFiles = (DROPFILES*) GlobalLock(hGlobal);
     if (!pDropFiles) 
     {
       DBGMSG("DataObject::GetData ERROR: GlobalLock returned null, aborting.\n");
-      return false;
+      GlobalFree(hGlobal);
+      return E_OUTOFMEMORY;
     }
     // Populate the dropfile structure and copy the file path
     pDropFiles->pFiles = sizeof(DROPFILES);
@@ -260,7 +291,7 @@ public:
     return S_OK;
   }
   
-  HRESULT STDMETHODCALLTYPE QueryGetData( FORMATETC *pFormat ) 
+  HRESULT STDMETHODCALLTYPE QueryGetData( FORMATETC *pFormat ) override
   {
     if (pFormat == nullptr) 
     {
@@ -277,6 +308,9 @@ public:
 
   HRESULT STDMETHODCALLTYPE GetCanonicalFormatEtc(FORMATETC*, FORMATETC* pFormatOut) override
   {
+    if (!pFormatOut)
+      return E_POINTER;
+
     pFormatOut->ptd = nullptr;
     return E_NOTIMPL;
   }
@@ -289,7 +323,7 @@ public:
     }
     if (direction == DATADIR_GET) 
     {
-      *resultHandle = new EnumFORMATETC(mFormatPtr);
+      *resultHandle = new EnumFORMATETC(&mFormat);
       return S_OK;
     }
     *resultHandle = nullptr;
@@ -297,15 +331,15 @@ public:
   }
 
   // unimplemented (unnecessary?) functions
-  HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*, STGMEDIUM*) { return E_NOTIMPL; }
-  HRESULT STDMETHODCALLTYPE SetData(FORMATETC*, STGMEDIUM*, BOOL) { return E_NOTIMPL; }
-  HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC*, DWORD, IAdviseSink*, DWORD*) { return E_NOTIMPL; }
-  HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) { return E_NOTIMPL; }
-  HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA**) { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE GetDataHere(FORMATETC*, STGMEDIUM*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE SetData(FORMATETC*, STGMEDIUM*, BOOL) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE DAdvise(FORMATETC*, DWORD, IAdviseSink*, DWORD*) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE DUnadvise(DWORD) override { return E_NOTIMPL; }
+  HRESULT STDMETHODCALLTYPE EnumDAdvise(IEnumSTATDATA**) override { return E_NOTIMPL; }
 private:
-  int mRefCount = 1;
+  LONG mRefCount = 1;
   std::string mFilePath;
-  const FORMATETC* const mFormatPtr;
+  FORMATETC mFormat;
 };
 } // end of DragAndDropHelpers namespace
 

@@ -101,7 +101,7 @@ public:
       base64.resize(GetBase64Length(dataSize) + 1);
       wdl_base64encode(reinterpret_cast<const unsigned char*>(pData), base64.data(), dataSize);
     }
-    str.SetFormatted(mMaxJSStringLength, "SAMFD(%i, %i, '%s')", msgTag, static_cast<int>(base64.size()), base64.data());
+    str.SetFormatted(mMaxJSStringLength, "SAMFD(%i, %i, '%s')", msgTag, static_cast<int>(base64.size()), base64.empty() ? "" : base64.data());
     EvaluateJavaScript(str.Get());
   }
   
@@ -124,56 +124,96 @@ public:
 
   void OnMessageFromWebView(const char* jsonStr) override
   {
+    if (!jsonStr)
+      return;
+
     auto json = nlohmann::json::parse(jsonStr, nullptr, false);
-    
-    if (json["msg"] == "SPVFUI")
+    if (!json.is_object() || !json.contains("msg") || !json["msg"].is_string())
+      return;
+
+    const auto& msg = json["msg"].get_ref<const std::string&>();
+
+    if (msg == "SPVFUI")
     {
-      assert(json["paramIdx"] > -1);
-      SendParameterValueFromUI(json["paramIdx"], json["value"]);
+      if (!json.contains("paramIdx") || !json["paramIdx"].is_number_integer() ||
+          !json.contains("value") || !json["value"].is_number())
+        return;
+      const int paramIdx = json["paramIdx"].get<int>();
+      if (paramIdx < 0 || paramIdx >= NParams())
+        return;
+      SendParameterValueFromUI(paramIdx, json["value"].get<double>());
     }
-    else if (json["msg"] == "BPCFUI")
+    else if (msg == "BPCFUI")
     {
-      assert(json["paramIdx"] > -1);
-      BeginInformHostOfParamChangeFromUI(json["paramIdx"]);
+      if (!json.contains("paramIdx") || !json["paramIdx"].is_number_integer())
+        return;
+      const int paramIdx = json["paramIdx"].get<int>();
+      if (paramIdx < 0 || paramIdx >= NParams())
+        return;
+      BeginInformHostOfParamChangeFromUI(paramIdx);
     }
-    else if (json["msg"] == "EPCFUI")
+    else if (msg == "EPCFUI")
     {
-      assert(json["paramIdx"] > -1);
-      EndInformHostOfParamChangeFromUI(json["paramIdx"]);
+      if (!json.contains("paramIdx") || !json["paramIdx"].is_number_integer())
+        return;
+      const int paramIdx = json["paramIdx"].get<int>();
+      if (paramIdx < 0 || paramIdx >= NParams())
+        return;
+      EndInformHostOfParamChangeFromUI(paramIdx);
     }
-    else if (json["msg"] == "SAMFUI")
+    else if (msg == "SAMFUI")
     {
+      if (!json.contains("msgTag") || !json["msgTag"].is_number_integer() ||
+          !json.contains("ctrlTag") || !json["ctrlTag"].is_number_integer())
+        return;
+
       std::vector<unsigned char> base64;
 
-      if(json.count("data") > 0 && json["data"].is_string())
+      if (json.contains("data") && json["data"].is_string())
       {
-        auto dStr = json["data"].get<std::string>();
-        int dSize = static_cast<int>(dStr.size());
-        
-        // calculate the exact size of the decoded base64 data
-        int numPaddingBytes = 0;
-        
-        if(dSize >= 2 && dStr[dSize-2] == '=')
-          numPaddingBytes = 2;
-        else if(dSize >= 1 && dStr[dSize-1] == '=')
-          numPaddingBytes = 1;
-        
-        base64.resize((dSize * 3) / 4 - numPaddingBytes);
-        wdl_base64decode(dStr.c_str(), base64.data(), static_cast<int>(base64.size()));
+        const auto& dStr = json["data"].get_ref<const std::string&>();
+        const size_t dSize = dStr.size();
+        if (dSize > 0 && dSize <= static_cast<size_t>(std::numeric_limits<int>::max()) / 3)
+        {
+          size_t numPaddingBytes = 0;
+          if (dSize >= 2 && dStr[dSize - 2] == '=')
+            numPaddingBytes = 2;
+          else if (dSize >= 1 && dStr[dSize - 1] == '=')
+            numPaddingBytes = 1;
+
+          const size_t rawDecoded = (dSize / 4) * 3 + ((dSize % 4) * 3) / 4;
+          if (rawDecoded > numPaddingBytes)
+          {
+            const size_t decodedSize = rawDecoded - numPaddingBytes;
+            base64.resize(decodedSize);
+            wdl_base64decode(dStr.c_str(), base64.data(), static_cast<int>(base64.size()));
+          }
+        }
       }
 
-      SendArbitraryMsgFromUI(json["msgTag"], json["ctrlTag"], static_cast<int>(base64.size()), base64.data());
+      SendArbitraryMsgFromUI(json["msgTag"].get<int>(), json["ctrlTag"].get<int>(), static_cast<int>(base64.size()), base64.data());
     }
-    else if(json["msg"] == "SMMFUI")
+    else if (msg == "SMMFUI")
     {
-      IMidiMsg msg {0, json["statusByte"].get<uint8_t>(),
-                       json["dataByte1"].get<uint8_t>(),
-                       json["dataByte2"].get<uint8_t>()};
-      SendMidiMsgFromUI(msg);
+      if (!json.contains("statusByte") || !json["statusByte"].is_number_integer() ||
+          !json.contains("dataByte1") || !json["dataByte1"].is_number_integer() ||
+          !json.contains("dataByte2") || !json["dataByte2"].is_number_integer())
+        return;
+      IMidiMsg midiMsg {0, json["statusByte"].get<uint8_t>(),
+                           json["dataByte1"].get<uint8_t>(),
+                           json["dataByte2"].get<uint8_t>()};
+      SendMidiMsgFromUI(midiMsg);
     }
-    else if(json["msg"] == "SKPFUI")
+    else if (msg == "SKPFUI")
     {
-      IKeyPress keyPress = ConvertToIKeyPress(json["keyCode"].get<uint32_t>(), json["utf8"].get<std::string>().c_str(), json["S"].get<bool>(), json["C"].get<bool>(), json["A"].get<bool>());
+      if (!json.contains("keyCode") || !json["keyCode"].is_number_integer() ||
+          !json.contains("utf8") || !json["utf8"].is_string() ||
+          !json.contains("S") || !json["S"].is_boolean() ||
+          !json.contains("C") || !json["C"].is_boolean() ||
+          !json.contains("A") || !json["A"].is_boolean() ||
+          !json.contains("isUp") || !json["isUp"].is_boolean())
+        return;
+      IKeyPress keyPress = ConvertToIKeyPress(json["keyCode"].get<uint32_t>(), json["utf8"].get_ref<const std::string&>().c_str(), json["S"].get<bool>(), json["C"].get<bool>(), json["A"].get<bool>());
       json["isUp"].get<bool>() ? OnKeyUp(keyPress) : OnKeyDown(keyPress); // return value not used
     }
   }
