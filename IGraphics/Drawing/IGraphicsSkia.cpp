@@ -129,37 +129,41 @@ IGraphicsSkia::Bitmap::Bitmap(sk_sp<SkSurface> surface, int width, int height, f
 
 IGraphicsSkia::Bitmap::Bitmap(const char* path, double sourceScale)
 {
-  sk_sp<SkData> data = SkData::MakeFromFileName(path);
+  sk_sp<SkData> data = path ? SkData::MakeFromFileName(path) : nullptr;
   
   assert(data && "Unable to load file at path");
   
-  auto image = SkImages::DeferredFromEncodedData(data);
+  auto image = data ? SkImages::DeferredFromEncodedData(data) : nullptr;
   
-  CheckRasterizeImage(image);
+  if (image)
+    CheckRasterizeImage(image);
   mDrawable.mImage = image;
   
   mDrawable.mIsSurface = false;
-  SetBitmap(&mDrawable, mDrawable.mImage->width(), mDrawable.mImage->height(), sourceScale, 1.f);
+  SetBitmap(&mDrawable, image ? image->width() : 0, image ? image->height() : 0, sourceScale, 1.f);
 }
 
 IGraphicsSkia::Bitmap::Bitmap(const void* pData, int size, double sourceScale)
 {
-  auto data = SkData::MakeWithoutCopy(pData, size);
-  auto image = SkImages::DeferredFromEncodedData(data);
+  auto data = (pData && size > 0) ? SkData::MakeWithCopy(pData, static_cast<size_t>(size)) : nullptr;
+  auto image = data ? SkImages::DeferredFromEncodedData(data) : nullptr;
   
-  CheckRasterizeImage(image);
+  if (image)
+    CheckRasterizeImage(image);
   mDrawable.mImage = image;
 
   mDrawable.mIsSurface = false;
-  SetBitmap(&mDrawable, mDrawable.mImage->width(), mDrawable.mImage->height(), sourceScale, 1.f);
+  SetBitmap(&mDrawable, image ? image->width() : 0, image ? image->height() : 0, sourceScale, 1.f);
 }
 
 IGraphicsSkia::Bitmap::Bitmap(sk_sp<SkImage> image, double sourceScale)
 {
-  CheckRasterizeImage(image);
+  if (image)
+    CheckRasterizeImage(image);
   mDrawable.mImage = image;
+  mDrawable.mIsSurface = false;
 
-  SetBitmap(&mDrawable, mDrawable.mImage->width(), mDrawable.mImage->height(), sourceScale, 1.f);
+  SetBitmap(&mDrawable, image ? image->width() : 0, image ? image->height() : 0, sourceScale, 1.f);
 }
 
 struct IGraphicsSkia::Font
@@ -256,10 +260,12 @@ SkPaint SkiaPaint(const IPattern& pattern, const IBlend* pBlend)
       SkPoint::Make(x2, y2)
     };
     
-    SkColor colors[8];
-    SkScalar positions[8];
+    constexpr int kMaxStops = 16;
+    SkColor colors[kMaxStops];
+    SkScalar positions[kMaxStops];
       
-    assert(numStops <= 8);
+    assert(numStops <= kMaxStops);
+    numStops = std::min(numStops, kMaxStops);
     
     for(int i = 0; i < numStops; i++)
     {
@@ -385,8 +391,10 @@ IGraphicsSkia::~IGraphicsSkia()
 
 bool IGraphicsSkia::BitmapExtSupported(const char* ext)
 {
+  if (!ext || !ext[0])
+    return false;
   char extLower[32];
-  ToLower(extLower, ext);
+  ToLower(extLower, ext, sizeof(extLower));
   return (strstr(extLower, "png") != nullptr) || (strstr(extLower, "jpg") != nullptr) || (strstr(extLower, "jpeg") != nullptr);
 }
 
@@ -462,7 +470,12 @@ void IGraphicsSkia::OnViewDestroyed()
   mScreenSurface = nullptr;
   mGrContext = nullptr;
 #elif defined IGRAPHICS_METAL
-  [(id<MTLCommandQueue>) mMTLCommandQueue release];
+  mSurface = nullptr;
+  mScreenSurface = nullptr;
+  mGrContext = nullptr;
+  mMTLDrawable = nullptr;
+  if (mMTLCommandQueue)
+    [(id<MTLCommandQueue>) mMTLCommandQueue release];
   mMTLCommandQueue = nullptr;
   mMTLLayer = nullptr;
   mMTLDevice = nullptr;
@@ -474,6 +487,12 @@ void IGraphicsSkia::DrawResize()
   ScopedGLContext scopedGLContext{this};
   auto w = static_cast<int>(std::ceil(static_cast<float>(WindowWidth()) * GetScreenScale()));
   auto h = static_cast<int>(std::ceil(static_cast<float>(WindowHeight()) * GetScreenScale()));
+  if (w <= 0 || h <= 0)
+  {
+    mSurface = nullptr;
+    mCanvas = nullptr;
+    return;
+  }
   
 #if defined IGRAPHICS_GL || defined IGRAPHICS_METAL
   if (mGrContext.get())
@@ -484,9 +503,20 @@ void IGraphicsSkia::DrawResize()
 #else
   #ifdef OS_WIN
     mSurface.reset();
-   
-    const size_t bmpSize = sizeof(BITMAPINFOHEADER) + (w * h * sizeof(uint32_t));
-    mSurfaceMemory.Resize(bmpSize);
+
+    if (static_cast<size_t>(w) > (static_cast<size_t>(std::numeric_limits<int>::max()) - sizeof(BITMAPINFO)) / (static_cast<size_t>(h) * sizeof(uint32_t)))
+    {
+      mCanvas = nullptr;
+      return;
+    }
+    const size_t pixelBytes = static_cast<size_t>(w) * static_cast<size_t>(h) * sizeof(uint32_t);
+    const size_t bmpSize = std::max(sizeof(BITMAPINFO), sizeof(BITMAPINFOHEADER) + pixelBytes);
+    mSurfaceMemory.Resize(static_cast<int>(bmpSize));
+    if (mSurfaceMemory.GetSize() < static_cast<int>(bmpSize) || !mSurfaceMemory.Get())
+    {
+      mCanvas = nullptr;
+      return;
+    }
     BITMAPINFO* bmpInfo = reinterpret_cast<BITMAPINFO*>(mSurfaceMemory.Get());
     ZeroMemory(bmpInfo, sizeof(BITMAPINFO));
     bmpInfo->bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
@@ -508,6 +538,10 @@ void IGraphicsSkia::DrawResize()
   {
     mCanvas = mSurface->getCanvas();
     mCanvas->save();
+  }
+  else
+  {
+    mCanvas = nullptr;
   }
 }
 
@@ -541,20 +575,25 @@ void IGraphicsSkia::BeginFrame()
     assert(mScreenSurface);
   }
 #elif defined IGRAPHICS_METAL
-  if (mGrContext.get())
+  if (mGrContext.get() && mMTLLayer)
   {
     int width = WindowWidth() * GetScreenScale();
     int height = WindowHeight() * GetScreenScale();
     
     id<CAMetalDrawable> drawable = [(CAMetalLayer*) mMTLLayer nextDrawable];
-    
-    GrMtlTextureInfo fbInfo;
-    fbInfo.fTexture.retain((const void*)(drawable.texture));
-    auto backendRT = GrBackendRenderTargets::MakeMtl(width, height, fbInfo);
-    mScreenSurface = SkSurfaces::WrapBackendRenderTarget(mGrContext.get(), backendRT, kTopLeft_GrSurfaceOrigin, kBGRA_8888_SkColorType, nullptr, nullptr);
-    
-    mMTLDrawable = (void*) drawable;
-    assert(mScreenSurface);
+    if (drawable && drawable.texture && width > 0 && height > 0)
+    {
+      GrMtlTextureInfo fbInfo;
+      fbInfo.fTexture.retain((const void*)(drawable.texture));
+      auto backendRT = GrBackendRenderTargets::MakeMtl(width, height, fbInfo);
+      mScreenSurface = SkSurfaces::WrapBackendRenderTarget(mGrContext.get(), backendRT, kTopLeft_GrSurfaceOrigin, kBGRA_8888_SkColorType, nullptr, nullptr);
+      mMTLDrawable = (void*) drawable;
+    }
+    else
+    {
+      mScreenSurface = nullptr;
+      mMTLDrawable = nullptr;
+    }
   }
 #endif
 
@@ -565,6 +604,8 @@ void IGraphicsSkia::EndFrame()
 {
 #ifdef IGRAPHICS_CPU
   #if defined OS_MAC || defined OS_IOS
+    if (!mSurface)
+      return;
     SkPixmap pixmap;
     mSurface->peekPixels(&pixmap);
     SkBitmap bmp;
@@ -575,6 +616,8 @@ void IGraphicsSkia::EndFrame()
     SkCGDrawBitmap(pCGContext, bmp, 0, 0);
     CGContextRestoreGState(pCGContext);
   #elif defined OS_WIN
+    if (!mSurface || !mSurfaceMemory.Get())
+      return;
     auto w = WindowWidth() * GetScreenScale();
     auto h = WindowHeight() * GetScreenScale();
     BITMAPINFO* bmpInfo = reinterpret_cast<BITMAPINFO*>(mSurfaceMemory.Get());
@@ -582,7 +625,6 @@ void IGraphicsSkia::EndFrame()
     PAINTSTRUCT ps;
     HDC hdc = BeginPaint(hWnd, &ps);
     StretchDIBits(hdc, 0, 0, w, h, 0, 0, w, h, bmpInfo->bmiColors, bmpInfo, DIB_RGB_COLORS, SRCCOPY);
-    ReleaseDC(hWnd, hdc);
     EndPaint(hWnd, &ps);
   #elif defined OS_LINUX
     SkPixmap pixels;
@@ -592,6 +634,9 @@ void IGraphicsSkia::EndFrame()
     #error NOT IMPLEMENTED
   #endif
 #else // GPU
+  if (!mSurface || !mScreenSurface)
+    return;
+
   mSurface->draw(mScreenSurface->getCanvas(), 0.0, 0.0, nullptr);
 
   if (auto dContext = GrAsDirectContext(mScreenSurface->getCanvas()->recordingContext())) {
@@ -599,11 +644,16 @@ void IGraphicsSkia::EndFrame()
   }
 
   #ifdef IGRAPHICS_METAL
-    id<MTLCommandBuffer> commandBuffer = [(id<MTLCommandQueue>) mMTLCommandQueue commandBuffer];
-    commandBuffer.label = @"Present";
-  
-    [commandBuffer presentDrawable:(id<CAMetalDrawable>) mMTLDrawable];
-    [commandBuffer commit];
+    if (mMTLCommandQueue && mMTLDrawable)
+    {
+      id<MTLCommandBuffer> commandBuffer = [(id<MTLCommandQueue>) mMTLCommandQueue commandBuffer];
+      commandBuffer.label = @"Present";
+    
+      [commandBuffer presentDrawable:(id<CAMetalDrawable>) mMTLDrawable];
+      [commandBuffer commit];
+    }
+    mScreenSurface = nullptr;
+    mMTLDrawable = nullptr;
   #endif
 #endif
 }
@@ -995,7 +1045,8 @@ APIBitmap* IGraphicsSkia::CreateAPIBitmap(int width, int height, float scale, do
   surface = SkSurfaces::Raster(info);
   #endif
 
-  surface->getCanvas()->save();
+  if (surface)
+    surface->getCanvas()->save();
 
   return new Bitmap(std::move(surface), width, height, scale, drawScale);
 }
@@ -1062,14 +1113,22 @@ void IGraphicsSkia::ApplyLayerDropShadow(ILayerPtr& layer, const IShadow& shadow
 void IGraphicsSkia::GetLayerBitmapData(const ILayerPtr& layer, RawBitmapData& data)
 {
   SkiaDrawable* pDrawable = layer->GetAPIBitmap()->GetBitmap();
-  size_t rowBytes = CalcRowBytes(pDrawable->mSurface->width());
-  int size = pDrawable->mSurface->height() * static_cast<int>(rowBytes);
+  if (!pDrawable || !pDrawable->mSurface)
+    return;
+  const int width = pDrawable->mSurface->width();
+  const int height = pDrawable->mSurface->height();
+  if (width <= 0 || height <= 0)
+    return;
+  const size_t rowBytes = CalcRowBytes(width);
+  if (rowBytes == 0 || static_cast<size_t>(height) > static_cast<size_t>(std::numeric_limits<int>::max()) / rowBytes)
+    return;
+  const int size = static_cast<int>(static_cast<size_t>(height) * rowBytes);
     
   data.Resize(size);
    
-  if (data.GetSize() >= size)
+  if (data.GetSize() >= size && data.Get())
   {
-    SkImageInfo info = SkImageInfo::MakeN32Premul(pDrawable->mSurface->width(), pDrawable->mSurface->height());
+    SkImageInfo info = SkImageInfo::MakeN32Premul(width, height);
     pDrawable->mSurface->readPixels(info, data.Get(), rowBytes, 0, 0);
   }
 }
@@ -1077,9 +1136,16 @@ void IGraphicsSkia::GetLayerBitmapData(const ILayerPtr& layer, RawBitmapData& da
 void IGraphicsSkia::ApplyShadowMask(ILayerPtr& layer, RawBitmapData& mask, const IShadow& shadow)
 {
   SkiaDrawable* pDrawable = layer->GetAPIBitmap()->GetBitmap();
+  if (!pDrawable || !pDrawable->mSurface)
+    return;
   int width = pDrawable->mSurface->width();
   int height = pDrawable->mSurface->height();
+  if (width <= 0 || height <= 0)
+    return;
   size_t rowBytes = CalcRowBytes(width);
+  if (rowBytes == 0 || static_cast<size_t>(height) > static_cast<size_t>(std::numeric_limits<int>::max()) / rowBytes ||
+      mask.GetSize() < static_cast<int>(static_cast<size_t>(height) * rowBytes) || !mask.Get())
+    return;
   double scale = layer->GetAPIBitmap()->GetDrawScale() * layer->GetAPIBitmap()->GetScale();
   
   SkCanvas* pCanvas = pDrawable->mSurface->getCanvas();

@@ -126,9 +126,10 @@ public:
   void* GetDrawContext() override { return (void*) mVG; }
     
   IBitmap LoadBitmap(const char* name, int nStates, bool framesAreHorizontal, int targetScale) override;
+  IBitmap LoadBitmap(const char* name, const void* pData, int dataSize, int nStates, bool framesAreHorizontal, int targetScale) override;
   /** Removes a bitmap loaded with LoadBitmap from this context's cache and deletes its texture. Every IBitmap that refers to it becomes invalid */
   void ReleaseBitmap(const IBitmap& bitmap) override;
-  void RetainBitmap(const IBitmap& bitmap, const char * cacheName) override { }; // NO-OP
+  void RetainBitmap(const IBitmap& bitmap, const char* cacheName) override;
   bool BitmapExtSupported(const char* ext) override;
 
   void DeleteFBO(NVGframebuffer* pBuffer);

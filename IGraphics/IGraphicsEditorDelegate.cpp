@@ -147,6 +147,8 @@ void IGEditorDelegate::OnParentWindowResize(int width, int height)
 {
   if (auto* pGraphics = GetUI()) 
   {
+    if (width <= 0 || height <= 0)
+      return;
 #ifdef OS_LINUX
     static_cast<IGraphicsLinux*>(pGraphics)->ResizeFromHost(width, height);
 #else
@@ -353,11 +355,19 @@ int IGEditorDelegate::UnserializeEditorSize(const IByteChunk& data, int startPos
   startPos = data.Get(&width, startPos);
   startPos = data.Get(&height, startPos);
   startPos = data.Get(&scale, startPos);
+  if (startPos < 0)
+    return startPos;
+
+  constexpr int kMaxDeserializedEditorDim = 16384;
+  const bool valid = width > 0 && height > 0 &&
+                     width <= kMaxDeserializedEditorDim && height <= kMaxDeserializedEditorDim &&
+                     std::isfinite(scale) && scale > 0.f && scale <= 16.f;
+  if (!valid)
+    return startPos;
     
   if (GetUI())
   {
-    if (width && height && scale)
-      GetUI()->Resize(width, height, scale);
+    GetUI()->Resize(width, height, scale);
   }
   else
   {

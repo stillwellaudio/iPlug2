@@ -201,6 +201,9 @@ void IGraphics::RemoveControl(int idx)
 
 void IGraphics::RemoveControl(IControl* pControl)
 {
+  if (!pControl)
+    return;
+
   if(ControlIsCaptured(pControl))
     ReleaseMouseCapture();
   
@@ -231,6 +234,8 @@ void IGraphics::RemoveAllControls()
 {
   ReleaseMouseCapture();
   ClearMouseOver();
+  ClearInTextEntryControl();
+  mInPopupMenu = nullptr;
   mKeyboardFocus = nullptr;
   mModalControl = nullptr;
 
@@ -294,25 +299,29 @@ void IGraphics::SetControlValueAfterPopupMenu(IPopupMenu* pMenu)
 {
   if (!mInPopupMenu)
     return;
-  
-  if (mIsContextMenu)
-    mInPopupMenu->OnContextSelection(pMenu ? pMenu->GetChosenItemIdx() : -1);
-  else
-    mInPopupMenu->OnPopupMenuSelection(!pMenu || pMenu->GetChosenItemIdx() == -1 ? nullptr : pMenu, mPopupMenuValIdx);
-  
-  int nVals = mInPopupMenu->NVals();
 
+  IControl* pControl = mInPopupMenu;
+  std::vector<int> paramIdxs;
+  const int nVals = pControl->NVals();
+  paramIdxs.reserve(nVals);
   for (int v = 0; v < nVals; v++)
   {
-    int paramIdx = mInPopupMenu->GetParamIdx(v);
-    
+    const int paramIdx = pControl->GetParamIdx(v);
     if (paramIdx > kNoParameter)
-    {
-      GetDelegate()->EndInformHostOfParamChangeFromUI(paramIdx);
-    }
+      paramIdxs.push_back(paramIdx);
   }
-  
+
   mInPopupMenu = nullptr;
+
+  if (mIsContextMenu)
+    pControl->OnContextSelection(pMenu ? pMenu->GetChosenItemIdx() : -1);
+  else
+    pControl->OnPopupMenuSelection(!pMenu || pMenu->GetChosenItemIdx() == -1 ? nullptr : pMenu, mPopupMenuValIdx);
+
+  for (int paramIdx : paramIdxs)
+  {
+    GetDelegate()->EndInformHostOfParamChangeFromUI(paramIdx);
+  }
 }
 
 void IGraphics::DeleteFromPopupMenu(IPopupMenu* pMenu, int itemIdx)
@@ -445,12 +454,29 @@ void IGraphics::AttachTextEntryControl()
 
 void IGraphics::RemoveTextEntryControl()
 {
+  if (mTextEntryControl)
+  {
+    if (mMouseOver == mTextEntryControl.get())
+      ClearMouseOver();
+
+    if (mKeyboardFocus == mTextEntryControl.get())
+      mKeyboardFocus = nullptr;
+
+    if (mInTextEntry == mTextEntryControl.get())
+      ClearInTextEntryControl();
+
+    for (auto itr = mCapturedMap.begin(); itr != mCapturedMap.end();)
+      itr = itr->second == mTextEntryControl.get() ? mCapturedMap.erase(itr) : std::next(itr);
+  }
+
   mTextEntryControl = nullptr;
 }
 
 void IGraphics::ShowBubbleControl(IControl* pCaller, float x, float y, const char* str, EDirection dir, IRECT minimumContentBounds)
 {
   assert(mBubbleControls.GetSize() && "No bubble controls attached");
+  if (mBubbleControls.GetSize() == 0)
+    return;
   
   if(MultiTouchEnabled())
   {
@@ -476,12 +502,11 @@ void IGraphics::ShowBubbleControl(IControl* pCaller, float x, float y, const cha
           availableBubbleControls.push_back(pBubbleControl);
       }
 
-      if(availableBubbleControls.size())
+      if (!availableBubbleControls.empty())
       {
-        // this works but why?
-        static int whichBubbleControl = 0;
-        availableBubbleControls[whichBubbleControl++]->ShowBubble(pCaller, x, y, str, dir, minimumContentBounds, touchID);
-        whichBubbleControl %= nBubbleControls;
+        const size_t idx = mNextBubbleControlIdx % availableBubbleControls.size();
+        mNextBubbleControlIdx = (idx + 1) % availableBubbleControls.size();
+        availableBubbleControls[idx]->ShowBubble(pCaller, x, y, str, dir, minimumContentBounds, touchID);
       }
     }
 //    else
@@ -510,6 +535,14 @@ void IGraphics::ShowFPSDisplay(bool enable)
   }
   else
   {
+    if (mPerfDisplay)
+    {
+      if (mKeyboardFocus == mPerfDisplay.get())
+        mKeyboardFocus = nullptr;
+
+      for (auto itr = mCapturedMap.begin(); itr != mCapturedMap.end();)
+        itr = itr->second == mPerfDisplay.get() ? mCapturedMap.erase(itr) : std::next(itr);
+    }
     mPerfDisplay = nullptr;
     ClearMouseOver();
   }
@@ -1179,19 +1212,24 @@ void IGraphics::OnMouseUp(const std::vector<IMouseInfo>& points)
       if(itr != mCapturedMap.end())
       {
         IControl* pCapturedControl = itr->second;
-      
-        pCapturedControl->OnMouseUp(x, y, mod);
-        pCapturedControl->SetDragLockedOut(false);
-      
-        int nVals = pCapturedControl->NVals();
-
+        std::vector<int> paramIdxs;
+        const int nVals = pCapturedControl->NVals();
+        paramIdxs.reserve(nVals);
         for (int v = 0; v < nVals; v++)
         {
-          if (pCapturedControl->GetParamIdx(v) > kNoParameter)
-            GetDelegate()->EndInformHostOfParamChangeFromUI(pCapturedControl->GetParamIdx(v));
+          const int paramIdx = pCapturedControl->GetParamIdx(v);
+          if (paramIdx > kNoParameter)
+            paramIdxs.push_back(paramIdx);
         }
-        
-        mCapturedMap.erase(mod.touchID);
+
+        pCapturedControl->SetDragLockedOut(false);
+        mCapturedMap.erase(itr);
+        pCapturedControl->OnMouseUp(x, y, mod);
+
+        for (int paramIdx : paramIdxs)
+        {
+          GetDelegate()->EndInformHostOfParamChangeFromUI(paramIdx);
+        }
       }
     }
   }
@@ -1250,7 +1288,13 @@ bool IGraphics::OnMouseOver(float x, float y, const IMouseMod& mod)
   if (pControl != mMouseOver)
   {
     if (mMouseOver)
-      mMouseOver->OnMouseOut();
+    {
+      IControl* pPrev = mMouseOver;
+      mMouseOver = nullptr;
+      pPrev->OnMouseOut();
+      // Re-resolve in case OnMouseOut removed or hid pControl.
+      pControl = GetMouseControl(x, y, false, true);
+    }
     
     mMouseOver = pControl;
   }
@@ -2010,10 +2054,11 @@ ISVG IGraphics::LoadSVG(const char* name, const void* pData, int dataSize, const
       pImage = nsvgParse(svgStr.Get(), units, dpi);
       
       assert(pImage);
-
-      svgDOM->setContainerSize(SkSize::Make(pImage->width, pImage->height));
-
-      nsvgDelete(pImage);
+      if (pImage)
+      {
+        svgDOM->setContainerSize(SkSize::Make(pImage->width, pImage->height));
+        nsvgDelete(pImage);
+      }
     }
 
     pHolder = new SVGHolder(svgDOM);
@@ -2103,6 +2148,11 @@ WDL_TypedBuf<uint8_t> IGraphics::LoadResource(const char* fileNameOrResID, const
       return result;
     }
     long size = ftell(fd);
+    if (size <= 0 || size > std::numeric_limits<int>::max())
+    {
+      fclose(fd);
+      return result;
+    }
 
     // Now reset to the start of the file so we can actually read it.
     if (fseek(fd, 0, SEEK_SET))
@@ -2111,9 +2161,15 @@ WDL_TypedBuf<uint8_t> IGraphics::LoadResource(const char* fileNameOrResID, const
       return result;
     }
 
-    result.Resize((int)size);
-    size_t bytesRead = fread(result.Get(), 1, (size_t)size, fd);
-    if (bytesRead != (size_t)size)
+    result.Resize(static_cast<int>(size));
+    if (result.GetSize() != static_cast<int>(size) || !result.Get())
+    {
+      fclose(fd);
+      result.Resize(0, true);
+      return result;
+    }
+    size_t bytesRead = fread(result.Get(), 1, static_cast<size_t>(size), fd);
+    if (bytesRead != static_cast<size_t>(size))
     {
       fclose(fd);
       result.Resize(0, true);
@@ -2140,9 +2196,11 @@ IBitmap IGraphics::LoadBitmap(const char* name, int nStates, bool framesAreHoriz
     std::unique_ptr<APIBitmap> loadedBitmap;
     int sourceScale = 0;
     
-    const char* ext = name + strlen(name) - 1;
-    while (ext >= name && *ext != '.') --ext;
-    ++ext;
+    if (!name || !name[0])
+      return IBitmap();
+
+    const char* dot = strrchr(name, '.');
+    const char* ext = dot ? dot + 1 : "";
     
     bool bitmapTypeSupported = BitmapExtSupported(ext);
     
@@ -2202,9 +2260,11 @@ IBitmap IGraphics::LoadBitmap(const char *name, const void *pData, int dataSize,
     std::unique_ptr<APIBitmap> loadedBitmap;
     int sourceScale = 0;
     
-    const char* ext = name + strlen(name) - 1;
-    while (ext >= name && *ext != '.') --ext;
-    ++ext;
+    if (!name || !name[0])
+      return IBitmap();
+
+    const char* dot = strrchr(name, '.');
+    const char* ext = dot ? dot + 1 : "";
     
     bool bitmapTypeSupported = BitmapExtSupported(ext);
     
@@ -2223,6 +2283,8 @@ IBitmap IGraphics::LoadBitmap(const char *name, const void *pData, int dataSize,
     // Protection from searching for non-existent bitmaps (e.g. typos in config.h or .rc)
     // Also protects from invalid bitmap data.
     assert(pAPIBitmap && "Bitmap not found");
+    if (!pAPIBitmap)
+      return IBitmap();
 
     // Scale or retain if needed (N.B. - scaling retains in the cache)
     if (pAPIBitmap->GetScale() != targetScale)
@@ -2488,6 +2550,31 @@ void IGraphics::ApplyLayerDropShadow(ILayerPtr& layer, const IShadow& shadow)
   auto GaussianBlurSwap = [](uint8_t* out, uint8_t* in, uint8_t* kernel, int width, int height,
                              int outStride, int inStride, int kernelSize, uint32_t norm)
   {
+    if (width <= 0 || height <= 0 || kernelSize <= 0 || norm == 0)
+      return;
+
+    // Fast 3-segment path assumes width >= 2 * kernelSize - 1; fall back to
+    // clamped loop for small layers (e.g. narrow controls at HiDPI scale).
+    if (width < kernelSize * 2 - 1)
+    {
+      for (int i = 0; i < height; i++, in += inStride)
+      {
+        for (int j = 0; j < width; j++)
+        {
+          uint32_t accum = in[j * 4] * kernel[0];
+          for (int k = 1; k < kernelSize; k++)
+          {
+            if (j - k >= 0)
+              accum += kernel[k] * in[(j - k) * 4];
+            if (j + k < width)
+              accum += kernel[k] * in[(j + k) * 4];
+          }
+          out[j * outStride + (i * 4)] = static_cast<uint8_t>(std::min(static_cast<uint32_t>(255), accum / norm));
+        }
+      }
+      return;
+    }
+
     int repeats = 0;
     int fullKernelSize = kernelSize * 2 + 1;
     uint32_t last = 0;
@@ -2557,8 +2644,11 @@ void IGraphics::ApplyLayerDropShadow(ILayerPtr& layer, const IShadow& shadow)
   int iSize = static_cast<int>(ceil(blurSize));
   int width = layer->GetAPIBitmap()->GetWidth();
   int height = layer->GetAPIBitmap()->GetHeight();
-  int stride1 = temp1.GetSize() / width;
-  int stride2 = flipped ? -temp1.GetSize() / height : temp1.GetSize() / height;
+  if (width <= 0 || height <= 0 || temp2.GetSize() < temp1.GetSize() ||
+      static_cast<size_t>(width) > static_cast<size_t>(temp1.GetSize()) / (static_cast<size_t>(height) * 4))
+    return;
+  int stride1 = height * 4;
+  int stride2 = flipped ? -(temp1.GetSize() / height) : (temp1.GetSize() / height);
   int stride3 = flipped ? -stride2 : stride2;
 
   kernel.Resize(iSize);
@@ -3270,6 +3360,8 @@ void IGraphics::DoDrawSVG(const ISVG& svg, const IBlend* pBlend, const IColor* p
   NSVGimage* pImage = svg.mImage;
   
   assert(pImage != nullptr);
+  if (!pImage)
+    return;
   
   for (NSVGshape* pShape = pImage->shapes; pShape; pShape = pShape->next)
   {

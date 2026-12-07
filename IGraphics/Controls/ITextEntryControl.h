@@ -88,6 +88,8 @@ private:
   STB_TexteditState mEditState;
   WDL_TypedBuf<float> mCharWidths;
   std::u16string mEditString;
+  int mMaxLength = 0;
+  IPopupMenu mContextMenu;
 };
 
 END_IGRAPHICS_NAMESPACE

@@ -717,6 +717,11 @@ public:
   
   virtual ~IContainerBase()
   {
+    for (int i = 0; i < mChildren.GetSize(); ++i)
+    {
+      if (IControl* pChild = mChildren.Get(i))
+        pChild->SetParent(nullptr);
+    }
     mChildren.Empty(false);
   }
   
@@ -1385,15 +1390,23 @@ public:
   
   virtual void ReleaseTouch(ITouchID touchID)
   {
-    mTouchStatus[GetTouchWithIdentifier(touchID)->index] = false;
+    if (auto* pTouch = GetTouchWithIdentifier(touchID))
+    {
+      if (pTouch->index >= 0 && pTouch->index < MAX_TOUCHES)
+        mTouchStatus[pTouch->index] = false;
+    }
     mTrackedTouches.erase(touchID);
   }
   
   virtual void UpdateTouch(ITouchID touchID, float x, float y, float radius)
   {
-    mTrackedTouches[touchID].x = x;
-    mTrackedTouches[touchID].y = y;
-    mTrackedTouches[touchID].radius = radius;
+    auto it = mTrackedTouches.find(touchID);
+    if (it != mTrackedTouches.end())
+    {
+      it->second.x = x;
+      it->second.y = y;
+      it->second.radius = radius;
+    }
   }
   
   void ClearAllTouches()
@@ -1491,7 +1504,7 @@ protected:
   float mHandleSize;
   double mGearing;
   bool mMouseDown = false;
-  double mMouseDragValue;
+  double mMouseDragValue = 0.;
 };
 
 /** A base class for mult-strip/track controls, such as multi-sliders, meters
@@ -2050,7 +2063,7 @@ public:
   void CheckSelectedItem();
 
 private:
-  void ScanDirectory(const char* path, IPopupMenu& menuToAddTo);
+  void ScanDirectory(const char* path, IPopupMenu& menuToAddTo, int depth = 0);
   void CollectSortedItems(IPopupMenu* pMenu);
   
 protected:

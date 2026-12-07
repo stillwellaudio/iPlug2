@@ -951,7 +951,7 @@ void ISwitchControlBase::SetAllStatesDisabled(bool disabled)
 
 void ISwitchControlBase::SetStateDisabled(int stateIdx, bool disabled)
 {
-  if(stateIdx >= 0 && stateIdx < mNumStates && mDisabledState.GetSize())
+  if (stateIdx >= 0 && stateIdx < mNumStates && stateIdx < mDisabledState.GetSize())
     mDisabledState.Get()[stateIdx] = disabled;
   
   SetDirty(false);
@@ -959,7 +959,7 @@ void ISwitchControlBase::SetStateDisabled(int stateIdx, bool disabled)
 
 bool ISwitchControlBase::GetStateDisabled(int stateIdx) const
 {
-  if(stateIdx >= 0 && stateIdx < mNumStates && mDisabledState.GetSize())
+  if (stateIdx >= 0 && stateIdx < mNumStates && stateIdx < mDisabledState.GetSize())
     return mDisabledState.Get()[stateIdx];
   return false;
 }
@@ -970,6 +970,14 @@ void ISwitchControlBase::OnInit()
     mNumStates = (int) GetParam()->GetRange() + 1;
  
   assert(mNumStates > 1);
+
+  if (mNumStates > 0 && mDisabledState.GetSize() != mNumStates)
+  {
+    const int oldSize = mDisabledState.GetSize();
+    mDisabledState.Resize(mNumStates);
+    for (int i = oldSize; i < mDisabledState.GetSize(); ++i)
+      mDisabledState.Get()[i] = false;
+  }
 
   if (mAccessibleRole == EAccessibleRole::Toggle || mAccessibleRole == EAccessibleRole::ComboBox)
     mAccessibleRole = mNumStates == 2 ? EAccessibleRole::Toggle : EAccessibleRole::ComboBox;
@@ -1349,6 +1357,7 @@ void IDirBrowseControlBase::ClearPathList()
   mPathLabels.Empty(true);
   mFiles.Empty(true);
   mItems.Empty(false);
+  mSelectedItemIndex = -1;
 }
 
 void IDirBrowseControlBase::SetSelectedFile(const char* filePath)
@@ -1375,28 +1384,35 @@ void IDirBrowseControlBase::SetSelectedFile(const char* filePath)
 
 void IDirBrowseControlBase::GetSelectedFile(WDL_String& path) const
 {
-  if (mSelectedItemIndex > -1)
+  if (mSelectedItemIndex >= 0 && mSelectedItemIndex < mItems.GetSize())
   {
-    IPopupMenu::Item* pItem = mItems.Get(mSelectedItemIndex);
-    path.Set(mFiles.Get(pItem->GetTag()));
+    if (IPopupMenu::Item* pItem = mItems.Get(mSelectedItemIndex))
+    {
+      if (WDL_String* pFile = mFiles.Get(pItem->GetTag()))
+      {
+        path.Set(pFile);
+        return;
+      }
+    }
   }
-  else
-  {
-    path.Set("");
-  }
+  path.Set("");
 }
 
 void IDirBrowseControlBase::CheckSelectedItem()
 {
-  if (mSelectedItemIndex > -1)
+  if (mSelectedItemIndex >= 0 && mSelectedItemIndex < mItems.GetSize())
   {
-    IPopupMenu::Item* pItem = mItems.Get(mSelectedItemIndex);
-    mMainMenu.CheckItemAlone(pItem);
+    if (IPopupMenu::Item* pItem = mItems.Get(mSelectedItemIndex))
+      mMainMenu.CheckItemAlone(pItem);
   }
 }
 
-void IDirBrowseControlBase::ScanDirectory(const char* path, IPopupMenu& menuToAddTo)
+void IDirBrowseControlBase::ScanDirectory(const char* path, IPopupMenu& menuToAddTo, int depth)
 {
+  constexpr int kMaxDirectoryScanDepth = 32;
+  if (!path || depth >= kMaxDirectoryScanDepth)
+    return;
+
   WDL_DirScan d;
 
   if (!d.First(path))
@@ -1412,7 +1428,7 @@ void IDirBrowseControlBase::ScanDirectory(const char* path, IPopupMenu& menuToAd
           d.GetCurrentFullFN(&subdir);
           IPopupMenu* pNewMenu = new IPopupMenu();
           menuToAddTo.AddItem(d.GetCurrentFN(), pNewMenu, -2);
-          ScanDirectory(subdir.Get(), *pNewMenu);
+          ScanDirectory(subdir.Get(), *pNewMenu, depth + 1);
         }
         else
         {

@@ -116,6 +116,11 @@ IGraphicsNanoVG::Bitmap::Bitmap(IGraphicsNanoVG* pGraphics, NVGcontext* pContext
   mGraphics = pGraphics;
   mVG = pContext;
   mFBO = nvgCreateFramebuffer(pContext, width, height, 0);
+  if (!mFBO)
+  {
+    SetBitmap(0, 0, 0, scale, drawScale);
+    return;
+  }
   
   nvgBindFramebuffer(mFBO);
   
@@ -276,13 +281,18 @@ const char* IGraphicsNanoVG::GetDrawingAPIStr()
 
 bool IGraphicsNanoVG::BitmapExtSupported(const char* ext)
 {
+  if (!ext || !ext[0])
+    return false;
   char extLower[32];
-  ToLower(extLower, ext);
+  ToLower(extLower, ext, sizeof(extLower));
   return (strstr(extLower, "png") != nullptr) || (strstr(extLower, "jpg") != nullptr) || (strstr(extLower, "jpeg") != nullptr);
 }
 
 IBitmap IGraphicsNanoVG::LoadBitmap(const char* name, int nStates, bool framesAreHorizontal, int targetScale)
 {
+  if (!name || !name[0])
+    return IBitmap();
+
   if (targetScale == 0)
     targetScale = GetRoundedBitmapScale();
 
@@ -293,9 +303,8 @@ IBitmap IGraphicsNanoVG::LoadBitmap(const char* name, int nStates, bool framesAr
   // If the bitmap is not already cached at the targetScale
   if (!pAPIBitmap)
   {
-    const char* ext = name + strlen(name) - 1;
-    while (ext >= name && *ext != '.') --ext;
-    ++ext;
+    const char* dot = strrchr(name, '.');
+    const char* ext = dot ? dot + 1 : "";
 
     WDL_String fullPathOrResourceID;
     int sourceScale = 0;
@@ -310,12 +319,48 @@ IBitmap IGraphicsNanoVG::LoadBitmap(const char* name, int nStates, bool framesAr
     }
 
     pAPIBitmap = LoadAPIBitmap(fullPathOrResourceID.Get(), sourceScale, resourceFound, ext);
+    if (!pAPIBitmap)
+      return IBitmap();
     
     storage.Add(pAPIBitmap, name, sourceScale);
 
     assert(pAPIBitmap && "Bitmap not loaded");
   }
   
+  return IBitmap(pAPIBitmap, nStates, framesAreHorizontal, name);
+}
+
+IBitmap IGraphicsNanoVG::LoadBitmap(const char* name, const void* pData, int dataSize, int nStates, bool framesAreHorizontal, int targetScale)
+{
+  if (!name || !name[0] || !pData || dataSize <= 0)
+    return IBitmap();
+
+  if (targetScale == 0)
+    targetScale = GetRoundedBitmapScale();
+
+  StaticStorage<APIBitmap>::Accessor storage(mBitmapCache);
+  APIBitmap* pAPIBitmap = storage.Find(name, targetScale);
+
+  if (!pAPIBitmap)
+  {
+    const char* dot = strrchr(name, '.');
+    const char* ext = dot ? dot + 1 : "";
+    if (!BitmapExtSupported(ext))
+      return IBitmap();
+
+    pAPIBitmap = LoadAPIBitmap(name, pData, dataSize, 1);
+    if (!pAPIBitmap)
+      return IBitmap();
+
+    if (pAPIBitmap->GetScale() != targetScale)
+    {
+      std::unique_ptr<APIBitmap> tempBitmap(pAPIBitmap);
+      return ScaleBitmap(IBitmap(tempBitmap.get(), nStates, framesAreHorizontal, name), name, targetScale);
+    }
+
+    storage.Add(pAPIBitmap, name, 1);
+  }
+
   return IBitmap(pAPIBitmap, nStates, framesAreHorizontal, name);
 }
 
@@ -327,6 +372,15 @@ void IGraphicsNanoVG::ReleaseBitmap(const IBitmap& bitmap)
   ScopedGLContext scopedGLCtx {this};
   StaticStorage<APIBitmap>::Accessor storage(mBitmapCache);
   storage.Remove(bitmap.GetAPIBitmap());
+}
+
+void IGraphicsNanoVG::RetainBitmap(const IBitmap& bitmap, const char* cacheName)
+{
+  if (!bitmap.IsValid())
+    return;
+
+  StaticStorage<APIBitmap>::Accessor storage(mBitmapCache);
+  storage.Add(bitmap.GetAPIBitmap(), cacheName, bitmap.GetScale());
 }
 
 APIBitmap* IGraphicsNanoVG::LoadAPIBitmap(const char* fileNameOrResID, int scale, EResourceLocation location, const char* ext)
@@ -370,25 +424,16 @@ APIBitmap* IGraphicsNanoVG::LoadAPIBitmap(const char* fileNameOrResID, int scale
 
 APIBitmap* IGraphicsNanoVG::LoadAPIBitmap(const char* name, const void* pData, int dataSize, int scale)
 {
-  StaticStorage<APIBitmap>::Accessor storage(mBitmapCache);
-  APIBitmap* pBitmap = storage.Find(name, scale);
+  int idx = 0;
+  int nvgImageFlags = 0;
 
-  if (!pBitmap)
+  if (pData && dataSize > 0)
   {
-    int idx = 0;
-    int nvgImageFlags = 0;
-
-    {
-      ScopedGLContext scopedGLCtx {this};
-      idx = nvgCreateImageMem(mVG, nvgImageFlags, (unsigned char*)pData, dataSize);
-    }
-    
-    pBitmap = new Bitmap(mVG, name, scale, idx, false);
-
-    storage.Add(pBitmap, name, scale);
+    ScopedGLContext scopedGLCtx {this};
+    idx = nvgCreateImageMem(mVG, nvgImageFlags, (unsigned char*)pData, dataSize);
   }
 
-  return pBitmap;
+  return new Bitmap(mVG, name, scale, idx, false);
 }
 
 APIBitmap* IGraphicsNanoVG::CreateAPIBitmap(int width, int height, float scale, double drawScale, bool cacheable)
@@ -412,14 +457,19 @@ APIBitmap* IGraphicsNanoVG::CreateAPIBitmap(int width, int height, float scale, 
 void IGraphicsNanoVG::GetLayerBitmapData(const ILayerPtr& layer, RawBitmapData& data)
 {
   const APIBitmap* pBitmap = layer->GetAPIBitmap();
-  int size = pBitmap->GetWidth() * pBitmap->GetHeight() * 4;
+  const int width = pBitmap->GetWidth();
+  const int height = pBitmap->GetHeight();
+  if (width <= 0 || height <= 0 ||
+      static_cast<size_t>(width) > static_cast<size_t>(std::numeric_limits<int>::max()) / (static_cast<size_t>(height) * 4))
+    return;
+  const int size = width * height * 4;
   
   data.Resize(size);
   
-  if (data.GetSize() >= size)
+  if (data.GetSize() >= size && data.Get())
   {
     PushLayer(layer.get());
-    nvgReadPixels(mVG, pBitmap->GetBitmap(), 0, 0, pBitmap->GetWidth(), pBitmap->GetHeight(), data.Get());
+    nvgReadPixels(mVG, pBitmap->GetBitmap(), 0, 0, width, height, data.Get());
     PopLayer();
   }
 }
@@ -429,9 +479,12 @@ void IGraphicsNanoVG::ApplyShadowMask(ILayerPtr& layer, RawBitmapData& mask, con
   const APIBitmap* pBitmap = layer->GetAPIBitmap();
   int width = pBitmap->GetWidth();
   int height = pBitmap->GetHeight();
+  if (width <= 0 || height <= 0 ||
+      static_cast<size_t>(width) > static_cast<size_t>(std::numeric_limits<int>::max()) / (static_cast<size_t>(height) * 4))
+    return;
   int size = width * height * 4;
   
-  if (mask.GetSize() >= size)
+  if (mask.GetSize() >= size && mask.Get())
   {
     if (!shadow.mDrawForeground)
     {
@@ -487,6 +540,8 @@ void IGraphicsNanoVG::OnViewDestroyed()
 
   StaticStorage<APIBitmap>::Accessor storage(mBitmapCache);
   storage.Clear();
+
+  ClearFBOStack();
   
   if(mMainFrameBuffer != nullptr)
     nvgDeleteFramebuffer(mMainFrameBuffer);
@@ -1019,6 +1074,8 @@ void IGraphicsNanoVG::DrawMultiLineText(const IText& text, const char* str, cons
 
   for (auto run : {0, 1})
   {
+    if (!str || !str[0])
+      break;
     start = str;
     end = str + strlen(str);
     while ((nRows = nvgTextBreakLines(mVG, start, end, width, rows, 3))) {

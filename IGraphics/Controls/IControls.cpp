@@ -590,8 +590,9 @@ IVMenuButtonControl::IVMenuButtonControl(const IRECT& bounds, int paramIdx, cons
     });
   });
   
-  SetResizeFunc([&](IContainerBase* pContainer, const IRECT& bounds) {
-    mButtonControl->SetTargetAndDrawRECTs(bounds);
+  SetResizeFunc([this](IContainerBase* pContainer, const IRECT& bounds) {
+    if (mButtonControl)
+      mButtonControl->SetTargetAndDrawRECTs(bounds);
   });
 }
 
@@ -612,22 +613,27 @@ bool IVMenuButtonControl::OnAccessibleAction(EAccessibleAction action, int nodeI
 void IVMenuButtonControl::SetStyle(const IVStyle& style)
 {
   IVectorBase::SetStyle(style);
-  mButtonControl->SetStyle(style.WithValueText(style.valueText.WithVAlign(EVAlign::Middle)));
+  if (mButtonControl)
+    mButtonControl->SetStyle(style.WithValueText(style.valueText.WithVAlign(EVAlign::Middle)));
 }
 
 void IVMenuButtonControl::SetValueFromDelegate(double value, int valIdx)
 {
   IContainerBase::SetValueFromDelegate(value, valIdx);
-  WDL_String str;
-  GetParam()->GetDisplayWithLabel(str);
-  mButtonControl->SetValueStr(str.Get());
+  if (mButtonControl && GetParam())
+  {
+    WDL_String str;
+    GetParam()->GetDisplayWithLabel(str);
+    mButtonControl->SetValueStr(str.Get());
+  }
 }
 
 void IVMenuButtonControl::OnPopupMenuSelection(IPopupMenu* pSelectedMenu, int valIdx)
 {
-  if (pSelectedMenu)
+  if (pSelectedMenu && mButtonControl)
   {
-    mButtonControl->SetValueStr(pSelectedMenu->GetChosenItem()->GetText());
+    if (const auto* pItem = pSelectedMenu->GetChosenItem())
+      mButtonControl->SetValueStr(pItem->GetText());
   }
   IControl::OnPopupMenuSelection(pSelectedMenu, valIdx);
 }
@@ -1662,7 +1668,9 @@ ISVGSwitchControl::ISVGSwitchControl(const IRECT& bounds, const std::initializer
 
 void ISVGSwitchControl::Draw(IGraphics& g)
 {
-  g.DrawSVG(mSVGs[GetSelectedIdx()], mRECT, &mBlend);
+  const int idx = GetSelectedIdx();
+  if (idx >= 0 && static_cast<size_t>(idx) < mSVGs.size())
+    g.DrawSVG(mSVGs[static_cast<size_t>(idx)], mRECT, &mBlend);
 }
 
 ISVGSliderControl::ISVGSliderControl(const IRECT& bounds, const ISVG& handleSVG, const ISVG& trackSVG, int paramIdx, EDirection dir, double gearing)
@@ -1881,12 +1889,18 @@ void IBMeterControl::OnMsgFromDelegate(int msgTag, int dataSize, const void* pDa
     int pos = 0;
     ISenderData<1, std::pair<float, float>> d;
     pos = stream.Get(&d, pos);
+    if (pos < 0 || d.chanOffset < 0 || d.nChans <= 0)
+      return;
+
+    const int maxChans = std::min(d.chanOffset + d.nChans, static_cast<int>(d.vals.size()));
     
     if (mResponse == EResponse::Log)
     {
       auto lowPointAbs = std::fabs(mLowRangeDB);
       auto rangeDB = std::fabs(mHighRangeDB - mLowRangeDB);
-      for (auto c = d.chanOffset; c < (d.chanOffset + d.nChans); c++)
+      if (rangeDB <= 0.f)
+        return;
+      for (auto c = d.chanOffset; c < maxChans && c < NVals(); c++)
       {
         auto avg = d.vals[c].second;
         auto ampValue = AmpToDB(avg);
@@ -1896,7 +1910,7 @@ void IBMeterControl::OnMsgFromDelegate(int msgTag, int dataSize, const void* pDa
     }
     else
     {
-      for (auto c = d.chanOffset; c < (d.chanOffset + d.nChans); c++)
+      for (auto c = d.chanOffset; c < maxChans && c < NVals(); c++)
       {
         auto avg = d.vals[c].second;
         SetValue(Clip(avg, 0.f, 1.f), c);

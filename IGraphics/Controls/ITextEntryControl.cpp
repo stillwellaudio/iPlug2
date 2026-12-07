@@ -159,7 +159,13 @@ void ITextEntryControl::OnMouseDown(float x, float y, const IMouseMod& mod)
   
   if(mod.R)
   {
-    static IPopupMenu menu {"", {"Cut", "Copy", "Paste"}, [&](IPopupMenu* pMenu) {
+    mContextMenu.Clear();
+    mContextMenu.AddItem("Cut");
+    mContextMenu.AddItem("Copy");
+    mContextMenu.AddItem("Paste");
+    mContextMenu.SetFunction([this](IPopupMenu* pMenu) {
+      if (!pMenu)
+        return;
       switch (pMenu->GetChosenItemIdx()) {
         case 0: Cut(); break;
         case 1: CopySelection(); break;
@@ -167,10 +173,9 @@ void ITextEntryControl::OnMouseDown(float x, float y, const IMouseMod& mod)
         default:
           break;
       }
-    }
-    };
+    });
     
-    GetUI()->CreatePopupMenu(*this, menu, x, y);
+    GetUI()->CreatePopupMenu(*this, mContextMenu, x, y);
   }
 }
 
@@ -259,8 +264,8 @@ bool ITextEntryControl::OnKeyDown(float x, float y, const IKeyPress& key)
     case kVK_NEXT: stbKey = STB_TEXTEDIT_K_PGDOWN; break;
     case kVK_HOME: stbKey = STB_TEXTEDIT_K_LINESTART; break;
     case kVK_END: stbKey = STB_TEXTEDIT_K_LINEEND; break;
-    case kVK_RETURN: CommitEdit(); break;
-    case kVK_ESCAPE: DismissEdit(); break;
+    case kVK_RETURN: CommitEdit(); return true;
+    case kVK_ESCAPE: DismissEdit(); return true;
     default:
     {
       // validate input based on param type
@@ -345,7 +350,15 @@ void ITextEntryControl::Paste()
   {
     CallSTB([&] {
       auto uText = UTF8ToUTF16String(fromClipboard.Get());
-      stb_textedit_paste (this, &mEditState, uText.data(), (int) uText.size());
+      std::u16string sanitized;
+      sanitized.reserve(uText.size());
+      for (char16_t ch : uText)
+      {
+        if (ch != u'\r' && ch != u'\n')
+          sanitized.push_back(ch);
+      }
+      if (!sanitized.empty())
+        stb_textedit_paste(this, &mEditState, sanitized.data(), static_cast<int>(sanitized.size()));
     });
   }
 }
@@ -378,6 +391,15 @@ int ITextEntryControl::DeleteChars(ITextEntryControl* _this, size_t pos, size_t 
 //static
 int ITextEntryControl::InsertChars(ITextEntryControl* _this, size_t pos, const char16_t* text, size_t num)
 {
+  if (!text || pos > _this->mEditString.size())
+    return false;
+  if (_this->mMaxLength > 0)
+  {
+    const size_t maxLen = static_cast<size_t>(_this->mMaxLength);
+    if (_this->mEditString.size() >= maxLen)
+      return false;
+    num = std::min(num, maxLen - _this->mEditString.size());
+  }
   _this->mEditString.insert(pos, text, num);
   _this->SetStr(UTF16ToUTF8String(_this->mEditString).c_str());
   _this->OnTextChange();
@@ -459,7 +481,10 @@ void ITextEntryControl::Layout(StbTexteditRow* row, ITextEntryControl* _this, in
 float ITextEntryControl::GetCharWidth(ITextEntryControl* _this, int n, int i)
 {
   _this->FillCharWidthCache();
-  return _this->mCharWidths.Get()[i]; // TODO: n not used?
+  const int idx = n + i;
+  if (idx < 0 || idx >= _this->mCharWidths.GetSize())
+    return 0.f;
+  return _this->mCharWidths.Get()[idx];
 }
 
 void ITextEntryControl::OnStateChanged()
@@ -521,6 +546,7 @@ float ITextEntryControl::MeasureCharWidth(char16_t c, char16_t nc)
 
 void ITextEntryControl::CreateTextEntry(int paramIdx, const IText& text, const IRECT& bounds, int length, const char* str)
 {
+  mMaxLength = length > 0 ? length : 0;
   SetTargetAndDrawRECTs(bounds);
   SetText(text);
   mText.mFGColor = mText.mTextEntryFGColor;
@@ -536,16 +562,19 @@ void ITextEntryControl::DismissEdit()
 {
   mEditing = false;
   SetTargetAndDrawRECTs(IRECT());
-  GetUI()->ClearInTextEntryControl();
-  GetUI()->SetAllControlsDirty();
+  IGraphics* pUI = GetUI();
+  pUI->ClearInTextEntryControl();
+  pUI->SetAllControlsDirty();
 }
 
 void ITextEntryControl::CommitEdit()
 {
   mEditing = false;
-  GetUI()->SetControlValueAfterTextEdit(UTF16ToUTF8String(mEditString).c_str());
+  std::string committed = UTF16ToUTF8String(mEditString);
   SetTargetAndDrawRECTs(IRECT());
-  GetUI()->SetAllControlsDirty();
+  IGraphics* pUI = GetUI();
+  pUI->SetControlValueAfterTextEdit(committed.c_str());
+  pUI->SetAllControlsDirty();
 }
 
 void ITextEntryControl::SetStr(const char* str)

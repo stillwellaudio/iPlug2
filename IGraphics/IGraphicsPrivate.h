@@ -206,7 +206,11 @@ public:
   bool IsCondensed() const  { return mMacStyle & (1 << 5); }
   bool IsExpanded() const   { return mMacStyle & (1 << 6); }
   
-  double GetHeightEMRatio() const { return mUnitsPerEM / static_cast<double>(mAscender - mDescender); }
+  double GetHeightEMRatio() const
+  {
+    const int span = mAscender - mDescender;
+    return span != 0 ? (mUnitsPerEM / static_cast<double>(span)) : 1.0;
+  }
 
   uint16_t GetUnitsPerEM() const { return mUnitsPerEM; }
   int16_t GetAscender() const    { return mAscender; }
@@ -411,6 +415,8 @@ public:
   
   IFontData(const void* data, int size, int faceIdx) : IFontInfo(data, size, faceIdx), mFaceIdx(faceIdx)
   {
+    if (!data || size <= 0)
+      return;
     const unsigned char* src = reinterpret_cast<const unsigned char*>(data);
     unsigned char* dest = ResizeOK(size);
     

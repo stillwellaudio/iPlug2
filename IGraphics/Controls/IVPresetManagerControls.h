@@ -78,9 +78,13 @@ public:
   {
     auto prevPresetFunc = [&](IControl* pCaller) {
       IPluginBase* pluginBase = dynamic_cast<IPluginBase*>(pCaller->GetDelegate());
+      if (!pluginBase)
+        return;
 
       int presetIdx = pluginBase->GetCurrentPresetIdx();
       int nPresets = pluginBase->NPresets();
+      if (nPresets <= 0)
+        return;
 
       presetIdx--;
       
@@ -92,9 +96,13 @@ public:
 
     auto nextPresetFunc = [&](IControl* pCaller) {
       IPluginBase* pluginBase = dynamic_cast<IPluginBase*>(pCaller->GetDelegate());
+      if (!pluginBase)
+        return;
 
       int presetIdx = pluginBase->GetCurrentPresetIdx();
       int nPresets = pluginBase->NPresets();
+      if (nPresets <= 0)
+        return;
 
       presetIdx++;
 
@@ -108,6 +116,8 @@ public:
       mMenu.Clear();
       
       IPluginBase* pluginBase = dynamic_cast<IPluginBase*>(pCaller->GetDelegate());
+      if (!pluginBase)
+        return;
 
       int currentPresetIdx = pluginBase->GetCurrentPresetIdx();
       int nPresets = pluginBase->NPresets();
