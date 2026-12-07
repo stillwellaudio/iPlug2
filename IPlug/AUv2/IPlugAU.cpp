@@ -1201,7 +1201,7 @@ OSStatus IPlugAU::SetProperty(AudioUnitPropertyID propID, AudioUnitScope scope, 
           {connection.mUpstreamRenderProc=renderProc;connection.mUpstreamObj=GetComponentInstanceStorage(pAUC->sourceAudioUnit);}
         }
         *mInBusConnections.Get(pAUC->destInputNumber)=connection;
-        mBusLayoutRenderCached=false;AssessInputConnections();InformListeners(propID,scope);return noErr;
+        mBusLayoutRenderCached.store(false, std::memory_order_release);AssessInputConnections();InformListeners(propID,scope);return noErr;
       }
       if (pAUC->destInputNumber >= mInBusConnections.GetSize())
       {
@@ -1353,7 +1353,7 @@ OSStatus IPlugAU::SetProperty(AudioUnitPropertyID propID, AudioUnitScope scope, 
       {
         pInBusConn->mUpstreamRenderCallback = *pCS;
       }
-      if (HasBusLayouts()) mBusLayoutRenderCached=false;
+      if (HasBusLayouts()) mBusLayoutRenderCached.store(false, std::memory_order_release);
       AssessInputConnections();
       if (HasBusLayouts()) InformListeners(propID,scope);
       return noErr;
@@ -1397,7 +1397,7 @@ OSStatus IPlugAU::SetProperty(AudioUnitPropertyID propID, AudioUnitScope scope, 
       const bool renderingOffline = (*((UInt32*) pData) != 0);
       // Offline render can restart at a timestamp used by live pre-roll.
       // A cached output from the other render mode is not part of this cycle.
-      if (HasBusLayouts() && renderingOffline!=GetRenderingOffline()) mBusLayoutRenderCached=false;
+      if (HasBusLayouts() && renderingOffline!=GetRenderingOffline()) mBusLayoutRenderCached.store(false, std::memory_order_release);
       SetRenderingOffline(renderingOffline);
       return noErr;
     }
@@ -2478,7 +2478,7 @@ OSStatus IPlugAU::DoInitialize(IPlugAU* _this)
 OSStatus IPlugAU::DoUninitialize(IPlugAU* _this)
 {
   _this->mActive = false;
-  _this->mBusLayoutRenderCached = false;
+  _this->mBusLayoutRenderCached.store(false, std::memory_order_release);
   _this->OnActivate(false);
   return noErr;
 }
@@ -2654,7 +2654,7 @@ OSStatus IPlugAU::DoRender(IPlugAU* _this, AudioUnitRenderActionFlags* ioActionF
 //static
 OSStatus IPlugAU::DoReset(IPlugAU* _this)
 {
-  _this->mBusLayoutRenderCached=false;
+  _this->mBusLayoutRenderCached.store(false, std::memory_order_release);
   _this->OnReset();
   return noErr;
 }
@@ -2792,7 +2792,7 @@ OSStatus IPlugAU::SetBusLayoutProperty(AudioUnitPropertyID prop, AudioUnitScope 
     }
     mPendingBusLayouts.buses[d]=std::move(buses);mBusLayoutProperties[d]=std::move(properties);mBusLayoutIsSet[d]=std::move(isSet);
     for (size_t b=old;b<count;++b) GetBus(scope,static_cast<UInt32>(b))->mNHostChannels=mPendingBusLayouts.buses[d][b].layout.NChannels();
-    mBusLayoutRenderCached=false;
+    mBusLayoutRenderCached.store(false, std::memory_order_release);
     InformListeners(prop,scope);
     InformListeners(kAudioUnitProperty_SupportedNumChannels,kAudioUnitScope_Global);
     InformListeners(kAudioUnitProperty_SupportedChannelLayoutTags,kAudioUnitScope_Input);
@@ -2826,7 +2826,7 @@ OSStatus IPlugAU::SetBusLayoutProperty(AudioUnitPropertyID prop, AudioUnitScope 
       aulayouts::ToNative(mPendingBusLayouts.buses[d][element].layout,mBusLayoutProperties[d][element]);
       mBusLayoutIsSet[d][element]=true;
     }
-    SetSampleRate(stream.mSampleRate);mBusLayoutRenderCached=false;
+    SetSampleRate(stream.mSampleRate);mBusLayoutRenderCached.store(false, std::memory_order_release);
     InformListeners(prop,scope);
     if (widthChanged) InformListeners(kAudioUnitProperty_AudioChannelLayout,scope);
     if (widthChanged)
@@ -2843,7 +2843,8 @@ OSStatus IPlugAU::SetBusLayoutProperty(AudioUnitPropertyID prop, AudioUnitScope 
   if (!set) layout=BusLayout::Discrete(bus->mNHostChannels,true);
   else
   {
-    if (!aulayouts::FromNative(data,size,GetBusBufferCapacity(static_cast<ERoute>(d),element),layout) ||
+    const uint32_t maxChannels=std::min<uint32_t>(AU_MAX_IO_CHANNELS,static_cast<uint32_t>(std::max(0,GetBusBufferCapacity(static_cast<ERoute>(d),element))));
+    if (!aulayouts::FromNative(data,size,maxChannels,layout) ||
         !aulayouts::ToNative(layout,bytes)) return kAudioUnitErr_InvalidPropertyValue;
     bool permitted=GetBusLayoutPolicy()->accept!=nullptr;
     for (const auto& c:GetBusLayoutPolicy()->configurations)
@@ -2864,7 +2865,7 @@ OSStatus IPlugAU::SetBusLayoutProperty(AudioUnitPropertyID prop, AudioUnitScope 
   bus->mNHostChannels=layout.NChannels();
   mPendingBusLayouts.buses[d][element].layout=std::move(layout);
   mBusLayoutProperties[d][element]=std::move(bytes);mBusLayoutIsSet[d][element]=set;
-  mBusLayoutRenderCached=false;
+  mBusLayoutRenderCached.store(false, std::memory_order_release);
   InformListeners(prop,scope);
   if (widthChanged) InformListeners(kAudioUnitProperty_StreamFormat,scope);
   InformListeners(kAudioUnitProperty_SupportedNumChannels,kAudioUnitScope_Global);
@@ -2904,22 +2905,24 @@ bool IPlugAU::PublishPendingBusLayouts()
   auto candidate=mPendingBusLayouts;
   for (int d=0;d<2;++d)
     for (size_t b=0;b<candidate.buses[d].size();++b)
-      if (candidate.buses[d][b].layout.NChannels()!=static_cast<uint32_t>(GetBus(d ? kAudioUnitScope_Output : kAudioUnitScope_Input,b)->mNHostChannels)) return false;
+      if (candidate.buses[d][b].layout.NChannels()>AU_MAX_IO_CHANNELS ||
+          candidate.buses[d][b].layout.NChannels()!=static_cast<uint32_t>(GetBus(d ? kAudioUnitScope_Output : kAudioUnitScope_Input,b)->mNHostChannels)) return false;
   if (!CanApplyBusLayout(candidate)) return false;
       AssessInputConnections();
-  mBusLayoutRenderCached=false;
+  mBusLayoutRenderCached.store(false, std::memory_order_release);
   return CommitBusLayout(std::move(candidate));
 }
 
 OSStatus IPlugAU::RenderBusLayouts(AudioUnitRenderActionFlags* flags, const AudioTimeStamp* timestamp,
                                   UInt32 outputBus, UInt32 frames, AudioBufferList* output)
 {
-  const auto* active=GetActiveBusLayoutConfiguration();
+  ScopedActiveBusLayoutReader layoutGuard(*this);
+  const auto* active=layoutGuard.Get();
   if (!mActive || !active) return kAudioUnitErr_Uninitialized;
   if (!timestamp || !flags || !output || outputBus>=active->buses[1].size() || frames>static_cast<UInt32>(GetBlockSize()) ||
       !(timestamp->mFlags & kAudioTimeStampSampleTimeValid) || !std::isfinite(timestamp->mSampleTime)) return kAudioUnitErr_InvalidPropertyValue;
   const auto& outBus=active->buses[1][outputBus];
-  if (output->mNumberBuffers!=outBus.layout.NChannels()) return kAudioUnitErr_InvalidPropertyValue;
+  if (output->mNumberBuffers!=outBus.layout.NChannels() || output->mNumberBuffers>AU_MAX_IO_CHANNELS) return kAudioUnitErr_InvalidPropertyValue;
   for (UInt32 c=0;c<output->mNumberBuffers;++c)
     if (output->mBuffers[c].mNumberChannels!=1 ||
         (output->mBuffers[c].mData && output->mBuffers[c].mDataByteSize<frames*sizeof(AudioSampleType))) return kAudioUnitErr_InvalidPropertyValue;
@@ -2930,7 +2933,7 @@ OSStatus IPlugAU::RenderBusLayouts(AudioUnitRenderActionFlags* flags, const Audi
     auto* callback=mRenderNotify.Get(i);
     callback->inputProc(callback->inputProcRefCon,&action,timestamp,outputBus,frames,output);
   }
-  if (!mBusLayoutRenderCached || timestamp->mSampleTime!=mLastRenderSampleTime)
+  if (!mBusLayoutRenderCached.load(std::memory_order_acquire) || timestamp->mSampleTime!=mLastRenderSampleTime)
   {
     if (!BeginBusLayoutBlock(frames)) return kAudioUnitErr_InvalidPropertyValue;
     std::memset(mOutScratchBuf.Get(),0,static_cast<size_t>(MaxNChannels(kOutput))*GetBlockSize()*sizeof(AudioSampleType));
@@ -2938,6 +2941,7 @@ OSStatus IPlugAU::RenderBusLayouts(AudioUnitRenderActionFlags* flags, const Audi
     {
       const auto* bus=mInBuses.Get(b);const auto* connection=mInBusConnections.Get(b);
       if (!active->buses[0][b].active || !bus->mConnected) continue;
+      if (active->buses[0][b].layout.NChannels()>AU_MAX_IO_CHANNELS) return kAudioUnitErr_InvalidPropertyValue;
       BufferList list{};auto* buffers=reinterpret_cast<AudioBufferList*>(&list);
       buffers->mNumberBuffers=active->buses[0][b].layout.NChannels();
       AudioSampleType* pointers[AU_MAX_IO_CHANNELS];
@@ -2970,6 +2974,7 @@ OSStatus IPlugAU::RenderBusLayouts(AudioUnitRenderActionFlags* flags, const Audi
     }
     for (size_t b=0;b<active->buses[1].size();++b)
     {
+      if (active->buses[1][b].layout.NChannels()>AU_MAX_IO_CHANNELS) return kAudioUnitErr_InvalidPropertyValue;
       AudioSampleType* pointers[AU_MAX_IO_CHANNELS];const int offset=GetBusBufferOffset(kOutput,b);
       for (UInt32 c=0;c<active->buses[1][b].layout.NChannels();++c) pointers[c]=mOutScratchBuf.Get()+(offset+c)*GetBlockSize();
       AttachBusBuffers(kOutput,b,active->buses[1][b].layout.NChannels(),pointers,frames);
@@ -2977,8 +2982,13 @@ OSStatus IPlugAU::RenderBusLayouts(AudioUnitRenderActionFlags* flags, const Audi
     IMidiMsg midi;while (mMidiMsgsFromEditor.Pop(midi)) ProcessMidiMsg(midi);
     mLastRenderTimeStamp=*timestamp;PreProcess();
     if (GetBypassed()) PassThroughBuffers(AudioSampleType(0),frames);
-    else ProcessBuffers(AudioSampleType(0),frames);
-    mLastRenderSampleTime=timestamp->mSampleTime;mBusLayoutRenderFrames=frames;mBusLayoutRenderCached=true;
+    else
+    {
+      ENTER_PARAMS_MUTEX
+      ProcessBuffers(AudioSampleType(0),frames);
+      LEAVE_PARAMS_MUTEX
+    }
+    mLastRenderSampleTime=timestamp->mSampleTime;mBusLayoutRenderFrames=frames;mBusLayoutRenderCached.store(true, std::memory_order_release);
   }
   else if (frames!=mBusLayoutRenderFrames) return kAudioUnitErr_InvalidPropertyValue;
   const int offset=GetBusBufferOffset(kOutput,outputBus);

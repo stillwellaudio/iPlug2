@@ -249,7 +249,7 @@ AAX_Result IPlugAAX::EffectInit()
     if (!CommitBusLayout(std::move(candidate))) return AAX_ERROR_INVALID_ARGUMENT;
   }
   OnReset();
-  mEffectInitialized = true;
+  mEffectInitialized.store(true, std::memory_order_release);
   
   return AAX_SUCCESS;
 }
@@ -299,6 +299,7 @@ void IPlugAAX::RenderAudio(AAX_SIPlugRenderInfo* pRenderInfo, const TParamValPai
   mBypassParameter->GetValueAsBool(&bypass);
   
   const int32_t numSamples=*(pRenderInfo->mNumSamples);
+  if (numSamples <= 0) return;
   const auto clearLayoutOutputs=[&]() {
     const auto* active=GetActiveBusLayoutConfiguration();
     if (!active || !pRenderInfo->mAudioOutputs || numSamples<=0) return;
@@ -781,11 +782,14 @@ AAX_Result IPlugAAX::SetChunk(AAX_CTypeID chunkID, const AAX_SPlugInChunk* pChun
 {
   TRACE
   // TODO: UI thread only?
+  if (!pChunk)
+    return AAX_ERROR_NULL_ARGUMENT;
   
   if (chunkID == GetUniqueID())
   {    
     IByteChunk chunk;
-    chunk.PutBytes(pChunk->fData, pChunk->fSize);
+    if (pChunk->fSize < 0 || chunk.PutBytes(pChunk->fData, pChunk->fSize) < 0)
+      return AAX_ERROR_MALFORMED_CHUNK;
     int pos = 0;
     //IByteChunk::GetIPlugVerFromChunk(chunk, pos); // TODO: IPlugVer should be in chunk!
 
@@ -850,7 +854,7 @@ AAX_Result IPlugAAX::NotificationReceived (AAX_CTypeID type, const void* pData, 
 //      break;
     case AAX_eNotificationEvent_SignalLatencyChanged:
     {
-      mHasPendingLatencyRequest = false;
+      mHasPendingLatencyRequest.store(false, std::memory_order_release);
       int32_t hostLatency = GetLatency();
       if (Controller() && Controller()->GetSignalLatency(&hostLatency) == AAX_SUCCESS)
       {
@@ -868,10 +872,10 @@ AAX_Result IPlugAAX::NotificationReceived (AAX_CTypeID type, const void* pData, 
         const bool enabled = (*static_cast<const int32_t*>(pData) != 0);
         SetHostDelayCompensationEnabled(enabled);
         OnHostDelayCompensationChanged(enabled);
-        if (!enabled && DefersLatencyChangesUntilHostAck() && mHasPendingLatencyRequest)
+        if (!enabled && DefersLatencyChangesUntilHostAck() &&
+            mHasPendingLatencyRequest.exchange(false, std::memory_order_acq_rel))
         {
-          const int pending = mPendingLatencyRequest;
-          mHasPendingLatencyRequest = false;
+          const int pending = mPendingLatencyRequest.load(std::memory_order_acquire);
           if (pending != GetLatency())
             IPlugProcessor::SetLatency(pending);
           OnHostLatencyChanged(pending);
@@ -933,29 +937,37 @@ void IPlugAAX::SetLatency(int latency)
   if (latency < 0)
     latency = 0;
 
-  if (mEffectInitialized)
+  const bool initialized = mEffectInitialized.load(std::memory_order_acquire);
+  if (initialized)
   {
-    if (!mHasPendingLatencyRequest && latency == GetLatency())
+    const bool hasPending = mHasPendingLatencyRequest.load(std::memory_order_acquire);
+    if (!hasPending && latency == GetLatency())
       return;
-    if (mHasPendingLatencyRequest && latency == mPendingLatencyRequest)
+    if (hasPending && latency == mPendingLatencyRequest.load(std::memory_order_relaxed))
       return;
   }
-
-  if (Controller())
-    Controller()->SetSignalLatency(latency);
 
   // Per AAX SDK (AAX_IController::SetSignalLatency), when Delay Compensation is
   // enabled Pro Tools may defer applying the requested latency until it sends
   // AAX_eNotificationEvent_SignalLatencyChanged. Plug-ins opting into the
   // handshake wait for that notification before switching algorithmic latency.
-  if (DefersLatencyChangesUntilHostAck() && mEffectInitialized && GetHostDelayCompensationEnabled())
+  // Record pending state BEFORE calling SetSignalLatency so a synchronous
+  // SignalLatencyChanged callback clears it cleanly instead of being overwritten.
+  if (DefersLatencyChangesUntilHostAck() && initialized && GetHostDelayCompensationEnabled())
   {
-    mPendingLatencyRequest = latency;
-    mHasPendingLatencyRequest = true;
+    mPendingLatencyRequest.store(latency, std::memory_order_relaxed);
+    mHasPendingLatencyRequest.store(true, std::memory_order_release);
+
+    if (Controller())
+      Controller()->SetSignalLatency(latency);
+
     return;
   }
 
-  mHasPendingLatencyRequest = false;
+  if (Controller())
+    Controller()->SetSignalLatency(latency);
+
+  mHasPendingLatencyRequest.store(false, std::memory_order_release);
   if (latency != GetLatency())
     IPlugProcessor::SetLatency(latency); // wait-free publish for PassThroughBuffers
   OnHostLatencyChanged(latency);

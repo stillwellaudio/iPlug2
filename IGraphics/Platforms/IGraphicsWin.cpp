@@ -120,15 +120,23 @@ typedef HGLRC(WINAPI* PFNWGLCREATECONTEXTATTRIBSARBPROC) (HDC hDC, HGLRC hShareC
 
 #pragma mark - File drop target
 
-namespace
-{
-class IGraphicsWinFileDropTarget final : public IDropTarget
+BEGIN_IPLUG_NAMESPACE
+BEGIN_IGRAPHICS_NAMESPACE
+
+class IGraphicsWin::FileDropTarget final : public IDropTarget
 {
 public:
-  IGraphicsWinFileDropTarget(IGraphicsWin* pGraphics, HWND hWnd)
+  FileDropTarget(IGraphicsWin* pGraphics, HWND hWnd)
   : mGraphics(pGraphics)
   , mHWnd(hWnd)
   {
+  }
+
+  void Detach()
+  {
+    mGraphics = nullptr;
+    mHWnd = nullptr;
+    mAcceptsDrop = false;
   }
 
   HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override
@@ -147,26 +155,29 @@ public:
     return E_NOINTERFACE;
   }
 
-  ULONG STDMETHODCALLTYPE AddRef() override { return ++mRefCount; }
+  ULONG STDMETHODCALLTYPE AddRef() override
+  {
+    return static_cast<ULONG>(InterlockedIncrement(&mRefCount));
+  }
 
   ULONG STDMETHODCALLTYPE Release() override
   {
-    const ULONG refCount = --mRefCount;
+    const LONG refCount = InterlockedDecrement(&mRefCount);
     if (refCount == 0)
       delete this;
-    return refCount;
+    return static_cast<ULONG>(refCount);
   }
 
   HRESULT STDMETHODCALLTYPE DragEnter(IDataObject* dataObject, DWORD, POINTL, DWORD* effect) override
   {
-    mAcceptsDrop = HasFileDrop(dataObject);
+    mAcceptsDrop = (mGraphics && mHWnd) && HasFileDrop(dataObject);
     SetDropEffect(effect, mAcceptsDrop);
     return S_OK;
   }
 
   HRESULT STDMETHODCALLTYPE DragOver(DWORD, POINTL, DWORD* effect) override
   {
-    SetDropEffect(effect, mAcceptsDrop);
+    SetDropEffect(effect, mGraphics && mHWnd && mAcceptsDrop);
     return S_OK;
   }
 
@@ -178,9 +189,13 @@ public:
 
   HRESULT STDMETHODCALLTYPE Drop(IDataObject* dataObject, DWORD, POINTL point, DWORD* effect) override
   {
+    // Hold a self-reference across drop delivery in case OnDrop closes the window
+    // and revokes/releases the drop target mid-callback.
+    AddRef();
     const bool handled = mAcceptsDrop && DeliverFileDrop(dataObject, point);
     SetDropEffect(effect, handled);
     mAcceptsDrop = false;
+    Release();
     return S_OK;
   }
 
@@ -216,34 +231,53 @@ private:
     if (FAILED(dataObject->GetData(&format, &medium)))
       return false;
 
+    if (medium.tymed != TYMED_HGLOBAL || !medium.hGlobal)
+    {
+      ReleaseStgMedium(&medium);
+      return false;
+    }
+
     std::vector<std::string> paths;
     HDROP hDrop = static_cast<HDROP>(medium.hGlobal);
     const UINT numDroppedFiles = DragQueryFileW(hDrop, 0xFFFFFFFF, nullptr, 0);
+    if (numDroppedFiles == 0 || numDroppedFiles == static_cast<UINT>(-1))
+    {
+      ReleaseStgMedium(&medium);
+      return false;
+    }
     paths.reserve(numDroppedFiles);
 
+    constexpr UINT kMaxDropPathLen = static_cast<UINT>(-1);
     for (UINT i = 0; i < numDroppedFiles; ++i)
     {
       const UINT pathLen = DragQueryFileW(hDrop, i, nullptr, 0);
-      std::vector<wchar_t> path(pathLen + 1, L'\0');
+      if (pathLen == 0 || pathLen >= kMaxDropPathLen)
+        continue;
+      std::vector<wchar_t> path(static_cast<size_t>(pathLen) + 1, L'\0');
       if (DragQueryFileW(hDrop, i, path.data(), static_cast<UINT>(path.size())))
         paths.emplace_back(UTF16AsUTF8(path.data()).Get());
     }
 
     ReleaseStgMedium(&medium);
 
-    if (paths.empty())
+    IGraphicsWin* pGraphics = mGraphics;
+    HWND hWnd = mHWnd;
+    if (!pGraphics || !hWnd || paths.empty())
       return false;
 
     POINT clientPoint = { static_cast<LONG>(point.x), static_cast<LONG>(point.y) };
-    ScreenToClient(mHWnd, &clientPoint);
+    ScreenToClient(hWnd, &clientPoint);
 
-    const float scale = mGraphics->GetTotalScale();
+    const float scale = pGraphics->GetTotalScale();
+    if (!(scale > 0.f))
+      return false;
+
     const float x = clientPoint.x / scale;
     const float y = clientPoint.y / scale;
 
     if (paths.size() == 1)
     {
-      mGraphics->OnDrop(paths[0].c_str(), x, y);
+      pGraphics->OnDrop(paths[0].c_str(), x, y);
     }
     else
     {
@@ -252,18 +286,20 @@ private:
       for (const auto& path : paths)
         pathPtrs.push_back(path.c_str());
 
-      mGraphics->OnDropMultiple(pathPtrs, x, y);
+      pGraphics->OnDropMultiple(pathPtrs, x, y);
     }
 
     return true;
   }
 
-  ULONG mRefCount = 1;
+  volatile LONG mRefCount = 1;
   IGraphicsWin* mGraphics = nullptr;
   HWND mHWnd = nullptr;
   bool mAcceptsDrop = false;
 };
-}
+
+END_IGRAPHICS_NAMESPACE
+END_IPLUG_NAMESPACE
 
 #pragma mark - Static storage
 
@@ -1340,10 +1376,15 @@ void* IGraphicsWin::OpenWindow(void* pParent)
 
     if (mOleInitialized)
     {
-      auto* dropTarget = new IGraphicsWinFileDropTarget(this, mPlugWnd);
-      const HRESULT registerResult = RegisterDragDrop(mPlugWnd, dropTarget);
+      mDropTarget = new FileDropTarget(this, mPlugWnd);
+      const HRESULT registerResult = RegisterDragDrop(mPlugWnd, mDropTarget);
       mOleDropTargetRegistered = SUCCEEDED(registerResult);
-      dropTarget->Release();
+      if (!mOleDropTargetRegistered)
+      {
+        mDropTarget->Detach();
+        mDropTarget->Release();
+        mDropTarget = nullptr;
+      }
     }
   }
 #ifdef IGRAPHICS_ACCESSKIT
@@ -1458,6 +1499,11 @@ void IGraphicsWin::CloseWindow()
 {
   if (mPlugWnd)
   {
+    if (mDropTarget)
+    {
+      mDropTarget->Detach();
+    }
+
 #ifdef IGRAPHICS_ACCESSKIT
     mAccessibility = nullptr;
 #endif
@@ -1490,6 +1536,13 @@ void IGraphicsWin::CloseWindow()
     {
       RevokeDragDrop(mPlugWnd);
       mOleDropTargetRegistered = false;
+    }
+
+    if (mDropTarget)
+    {
+      mDropTarget->Detach();
+      mDropTarget->Release();
+      mDropTarget = nullptr;
     }
 
     if (mOleInitialized)

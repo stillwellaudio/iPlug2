@@ -10,6 +10,7 @@
 #include "AAX_UIDs.h"
 #include "AAX_IString.h"
 #include <cstring>
+#include <functional>
 
 class AAXTestHost final : public AAX_IACFController_V3,
                           public AAX_IACFTransport,
@@ -20,6 +21,7 @@ public:
   AAX_Result inputResult = AAX_SUCCESS, outputResult = AAX_SUCCESS;
   acfUInt32 references = 1;
   int32_t latency = 0;
+  std::function<void(int32_t)> onSetSignalLatency;
   int64_t state = 0;
   IACFUnknown* Unknown() { return static_cast<AAX_IACFController*>(this); }
   ACFRESULT ACFMETHODCALLTYPE QueryInterface(const acfIID& iid, void** result) override
@@ -43,7 +45,13 @@ public:
   AAX_Result GetInputStemFormat(AAX_EStemFormat* value) const override { if (inputResult == AAX_SUCCESS) *value = input; return inputResult; }
   AAX_Result GetOutputStemFormat(AAX_EStemFormat* value) const override { if (outputResult == AAX_SUCCESS) *value = output; return outputResult; }
   AAX_Result GetSignalLatency(int32_t* value) const override { *value = latency; return AAX_SUCCESS; }
-  AAX_Result SetSignalLatency(int32_t value) override { latency = value; return AAX_SUCCESS; }
+  AAX_Result SetSignalLatency(int32_t value) override
+  {
+    latency = value;
+    if (onSetSignalLatency)
+      onSetSignalLatency(value);
+    return AAX_SUCCESS;
+  }
   AAX_Result GetCycleCount(AAX_EProperty, AAX_CPropertyValue* value) const override { *value = 0; return AAX_SUCCESS; }
   AAX_Result GetTODLocation(AAX_CTimeOfDay* value) const override { *value = 0; return AAX_SUCCESS; }
   AAX_Result SetCycleCount(AAX_EProperty*, AAX_CPropertyValue*, int32_t) override { return AAX_SUCCESS; }

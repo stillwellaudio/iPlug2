@@ -208,8 +208,8 @@ private:
   virtual bool GUIWindowAttach(void* parent) noexcept;
   bool OpenGUIWindow() noexcept;
 
-#if defined OS_LINUX
   void onMainThread() noexcept override;
+#if defined OS_LINUX
   std::atomic<bool> mLinuxIdlePending{false};
 #if defined WEBVIEW_EDITOR_DELEGATE
   std::unique_ptr<Timer> mWebViewTimer;
@@ -268,10 +268,11 @@ private:
   int mConfigIdx = 0;
   int mTailCount = 0;
   bool mHostHasTail = false;
-  bool mTailUpdate = false;
-  bool mLatencyUpdate = false;
-  bool mLatencyRestartRequested = false;
-  int mPendingLatency = 0;
+  std::atomic<bool> mTailUpdate {false};
+  std::atomic<bool> mLatencyUpdate {false};
+  std::atomic<bool> mLatencyRestartRequested {false};
+  std::atomic<bool> mLatencyRestartPending {false};
+  std::atomic<int> mPendingLatency {0};
   bool mParamsRescanAllPending = false; // a full parameter rescan has to wait until the plug-in is deactivated
   
   void* mWindow = nullptr;

@@ -321,7 +321,7 @@ void BundleResourcePath(WDL_String& path, void* pExtra)
 void DesktopPath(WDL_String& path)
 {
   const char* home = getenv("HOME");
-  if (!home || home[0] != '/')
+  if (!IsSafeAbsoluteDir(home))
   {
     path.Set("");
     return;
@@ -333,7 +333,7 @@ void DesktopPath(WDL_String& path)
 void UserHomePath(WDL_String& path)
 {
   const char* home = getenv("HOME");
-  path.Set(home && home[0] == '/' ? home : "");
+  path.Set(IsSafeAbsoluteDir(home) ? home : "");
 }
 
 void AppSupportPath(WDL_String& path, bool isSystem)
@@ -348,7 +348,8 @@ void VST3PresetsPath(
   WDL_String& path, const char* mfrName, const char* pluginName, bool isSystem)
 {
   path.Set("");
-  if (!CStringHasContents(mfrName) || !CStringHasContents(pluginName))
+  if (!CStringHasContents(mfrName) || !CStringHasContents(pluginName) ||
+      PathHasDotDotComponent(mfrName) || PathHasDotDotComponent(pluginName))
     return;
 
   std::filesystem::path basePath;
@@ -359,7 +360,7 @@ void VST3PresetsPath(
   else
   {
     const char* home = getenv("HOME");
-    if (!home || home[0] != '/')
+    if (!IsSafeAbsoluteDir(home))
       return;
     basePath = std::filesystem::path(home) / ".vst3" / "presets";
   }
@@ -370,7 +371,7 @@ void VST3PresetsPath(
 void INIPath(WDL_String& path, const char* pluginName)
 {
   SetXDGPath(path, "XDG_CONFIG_HOME", ".config");
-  if (path.GetLength() > 0 && CStringHasContents(pluginName))
+  if (path.GetLength() > 0 && CStringHasContents(pluginName) && !PathHasDotDotComponent(pluginName))
   {
     const auto settingsPath = std::filesystem::path(path.Get()) / pluginName;
     path.Set(settingsPath.lexically_normal().string().c_str());

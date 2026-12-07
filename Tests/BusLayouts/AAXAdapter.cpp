@@ -423,6 +423,48 @@ void CheckLatencyHandshakeAndConcurrency()
     CHECK(probe.GetLatency() == 192);
     CHECK(probe.ackCount == 5 && probe.lastAckLatency == 192);
 
+    // F8 regression: synchronous SignalLatencyChanged delivered inside SetSignalLatency
+    // must not leave a stale pending latency request behind.
+    host.onSetSignalLatency = [&](int32_t) {
+      CHECK(probe.NotificationReceived(AAX_eNotificationEvent_SignalLatencyChanged, nullptr, 0) == AAX_SUCCESS);
+    };
+    probe.SetLatency(320);
+    host.onSetSignalLatency = nullptr;
+    CHECK(probe.GetLatency() == 320);
+    CHECK(probe.ackCount == 6 && probe.lastAckLatency == 320);
+    // Disabling ADC afterward must NOT fire a stale pending callback.
+    CHECK(probe.NotificationReceived(AAX_eNotificationEvent_DelayCompensationState, &adcOff, sizeof(adcOff)) == AAX_SUCCESS);
+    CHECK(probe.ackCount == 6 && probe.GetLatency() == 320);
+    CHECK(probe.NotificationReceived(AAX_eNotificationEvent_DelayCompensationState, &adcOn, sizeof(adcOn)) == AAX_SUCCESS);
+
+    // F7 regression: SetChunk rejects null pChunk and negative fSize cleanly.
+    CHECK(probe.SetChunk(probe.GetUniqueID(), nullptr) == AAX_ERROR_NULL_ARGUMENT);
+    AAX_SPlugInChunk badChunk{};
+    badChunk.fChunkID = probe.GetUniqueID();
+    badChunk.fSize = -1;
+    CHECK(probe.SetChunk(probe.GetUniqueID(), &badChunk) == AAX_ERROR_MALFORMED_CHUNK);
+
+    // F10 regression: RenderAudio with negative numSamples must return cleanly without crashing.
+    {
+      std::vector<float> inLNeg(64, 0.5f), inRNeg(64, -0.5f), outLNeg(64, 0.f), outRNeg(64, 0.f);
+      float* insNeg[2] = {inLNeg.data(), inRNeg.data()};
+      float* outsNeg[2] = {outLNeg.data(), outRNeg.data()};
+      int32_t negFrames = -16;
+      int64_t negState = 0;
+      float negMeterValues[2]{};
+      float* negMeters[2] = {negMeterValues, negMeterValues + 1};
+      AAXTestTransportNode negTransport(probe.TestTransport());
+      AAX_SIPlugPrivateData negPrivateData{};
+      AAX_SIPlugRenderInfo negInfo{};
+      negInfo.mAudioInputs = insNeg; negInfo.mAudioOutputs = outsNeg; negInfo.mNumSamples = &negFrames;
+      negInfo.mCurrentStateNum = &negState; negInfo.mTransportNode = &negTransport;
+      negInfo.mMeters = negMeters; negInfo.mPrivateData = &negPrivateData;
+      CHECK(probe.ResetFieldData(AAX_FIELD_INDEX(AAX_SIPlugRenderInfo, mPrivateData), &negPrivateData, sizeof(negPrivateData)) == AAX_SUCCESS);
+      AAX_SIPlugRenderInfo* negInstances[] = {&negInfo};
+      AAX_CIPlugParameters::StaticRenderAudio(negInstances, negInstances + 1);
+      CHECK(probe.renders.load() == 0);
+    }
+
     // 2. HandlesHostBypassInternally: keeps ProcessBlock running and notifies OnHostBypassChanged.
     std::vector<float> inL(64, 0.5f), inR(64, -0.5f), outL(64, 0.f), outR(64, 0.f);
     float* ins[2] = {inL.data(), inR.data()};

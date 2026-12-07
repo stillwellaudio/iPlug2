@@ -70,13 +70,35 @@ inline std::string PluginResourcePathFromModule(const std::filesystem::path& mod
   return CLAPResourcePathFromModule(modulePath);
 }
 
+inline bool HasDotDotComponent(std::string_view path)
+{
+  size_t pos = 0;
+  while (pos < path.size())
+  {
+    const size_t slash = path.find('/', pos);
+    const size_t end = (slash == std::string_view::npos) ? path.size() : slash;
+    if (end - pos == 2 && path[pos] == '.' && path[pos + 1] == '.')
+      return true;
+    if (slash == std::string_view::npos)
+      break;
+    pos = slash + 1;
+  }
+  return false;
+}
+
+inline bool IsSafeAbsoluteDir(const char* dir)
+{
+  return dir && dir[0] == '/' && !HasDotDotComponent(dir);
+}
+
 inline std::string ResolveXDGPath(
   const char* configuredPath, const char* homePath, const char* fallbackRelativePath)
 {
-  if (configuredPath && configuredPath[0] == '/')
+  if (IsSafeAbsoluteDir(configuredPath))
     return RemoveTrailingSeparators(configuredPath);
 
-  if (!homePath || homePath[0] != '/' || !fallbackRelativePath || !fallbackRelativePath[0])
+  if (!IsSafeAbsoluteDir(homePath) || !fallbackRelativePath || !fallbackRelativePath[0]
+      || HasDotDotComponent(fallbackRelativePath))
     return {};
 
   return (std::filesystem::path(homePath) / fallbackRelativePath).lexically_normal().string();

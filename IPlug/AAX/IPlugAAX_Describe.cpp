@@ -141,7 +141,13 @@ AAX_Result GetEffectDescriptions(AAX_ICollection* pC)
 #endif
     if (!aaxlayouts::ValidatePolicy(*busLayouts, kRequireAudioSuiteID))
       return AAX_ERROR_INVALID_ARGUMENT;
-    WDL_PtrList<IOConfig> numericConfigs;
+    struct ScopedIOConfigList
+    {
+      WDL_PtrList<IOConfig> list;
+      ~ScopedIOConfigList() { list.Empty(true); }
+    };
+    ScopedIOConfigList numericConfigsGuard;
+    auto& numericConfigs = numericConfigsGuard.list;
     int ignoredInChannels=0, ignoredOutChannels=0, ignoredInBuses=0, ignoredOutBuses=0;
     const int numericCount=IPlugProcessor::ParseChannelIOStr(PLUG_CHANNEL_IO, numericConfigs, ignoredInChannels, ignoredOutChannels, ignoredInBuses, ignoredOutBuses);
     const auto hasNumericShape = [&](const BusLayoutConfiguration& layout) {
@@ -203,7 +209,13 @@ AAX_Result GetEffectDescriptions(AAX_ICollection* pC)
   }
   else
   {
-  WDL_PtrList<IOConfig> channelIO;
+  struct ScopedIOConfigList
+  {
+    WDL_PtrList<IOConfig> list;
+    ~ScopedIOConfigList() { list.Empty(true); }
+  };
+  ScopedIOConfigList channelIOGuard;
+  auto& channelIO = channelIOGuard.list;
   int totalNInChans = 0, totalNOutChans = 0;
   int totalNInBuses = 0, totalNOutBuses = 0;
   

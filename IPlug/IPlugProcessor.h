@@ -111,7 +111,7 @@ public:
    * negotiation. Access on the negotiation thread, or audio thread while activated;
    * UI threads must receive a copied snapshot via lifecycle synchronization/messages. */
   const BusLayoutConfiguration* GetActiveBusLayoutConfiguration() const
-  { return mHasActiveBusLayout ? &mActiveBusLayout : nullptr; }
+  { return mActiveBusLayout.load(std::memory_order_acquire); }
   const LayoutBus* GetActiveBusLayout(ERoute direction, int bus) const;
   int GetBusBufferOffset(ERoute direction, int bus) const;
   int GetBusBufferCapacity(ERoute direction, int bus) const;
@@ -157,7 +157,7 @@ public:
   int GetLatency() const { return mLatency.load(std::memory_order_relaxed); }
 
   /** @return The tail size in samples (useful for reverberation plug-ins, that may need to decay after the transport stops or an audio item ends) */
-  int GetTailSize() const { return mTailSize; }
+  int GetTailSize() const { return mTailSize.load(std::memory_order_relaxed); }
 
   /** @return \c true if the plugin has an infinite tail */
   bool GetTailIsInfinite() const { return GetTailSize() == kTailInfinite; }
@@ -291,7 +291,7 @@ public:
    * Use kTailInfinite for an infinite tail
    * You may also use kTailNone for no tail (but this is default in any case)
    * @param tailSize the new tailsize in samples*/
-  virtual void SetTailSize(int tailSize) { mTailSize = tailSize; }
+  virtual void SetTailSize(int tailSize) { mTailSize.store(tailSize, std::memory_order_relaxed); }
 
   /** A static method to parse the config.h channel I/O string.
    * @param IOStr Space separated cstring list of I/O configurations for this plug-in in the format ninchans-noutchans.
@@ -307,6 +307,36 @@ public:
   static int ParseChannelIOStr(const char* IOStr, WDL_PtrList<IOConfig>& channelIOList, int& totalNInChans, int& totalNOutChans, int& totalNInBuses, int& totalNOutBuses);
 
 protected:
+  /** Audio-thread RAII guard pinning the active BusLayoutConfiguration snapshot
+   * against concurrent writer retirement (e.g. AUv2 same-width layout edits
+   * while rendering). Re-entrant on the single audio thread; zero allocations. */
+  class ScopedActiveBusLayoutReader
+  {
+  public:
+    explicit ScopedActiveBusLayoutReader(const IPlugProcessor& processor) noexcept
+    : mProcessor(processor)
+    {
+      if (mProcessor.mActiveBusLayoutReadDepth++ == 0)
+        mProcessor.mActiveBusLayoutEpoch.fetch_add(1, std::memory_order_seq_cst);
+      mConfig = mProcessor.mActiveBusLayout.load(std::memory_order_seq_cst);
+    }
+
+    ~ScopedActiveBusLayoutReader() noexcept
+    {
+      if (--mProcessor.mActiveBusLayoutReadDepth == 0)
+        mProcessor.mActiveBusLayoutEpoch.fetch_add(1, std::memory_order_release);
+    }
+
+    ScopedActiveBusLayoutReader(const ScopedActiveBusLayoutReader&) = delete;
+    ScopedActiveBusLayoutReader& operator=(const ScopedActiveBusLayoutReader&) = delete;
+
+    const BusLayoutConfiguration* Get() const noexcept { return mConfig; }
+
+  private:
+    const IPlugProcessor& mProcessor;
+    const BusLayoutConfiguration* mConfig = nullptr;
+  };
+
 #pragma mark - Methods called by the API class - you do not call these methods in your plug-in class
   void SetChannelConnections(ERoute direction, int idx, int n, bool connected);
   void InitLatencyDelay();
@@ -341,6 +371,11 @@ private:
     int latency = 0;
     int position = 0;
   };
+  struct RetiredBusLayoutConfig
+  {
+    const BusLayoutConfiguration* config;
+    uint64_t epoch;
+  };
   struct RetiredBusLayoutDelay
   {
     BusLayoutDelayState* state;
@@ -349,13 +384,17 @@ private:
   int BusLayoutNumericShape(const BusLayoutConfiguration& candidate) const;
   void PublishLatencyDelay(int samples);
   void ReclaimRetiredLatencyDelaysLocked();
+  void ReclaimRetiredBusLayoutConfigsLocked();
   void ResizeBusLayoutDelay();
   void ReclaimRetiredBusLayoutDelaysLocked();
   void PassThroughBusLayouts(sample** inputs, sample** outputs, int nFrames, bool delay);
   const BusLayoutPolicy* mBusLayoutPolicy = nullptr;
   bool mBusLayoutsValid = false;
-  bool mHasActiveBusLayout = false;
-  BusLayoutConfiguration mActiveBusLayout;
+  std::atomic<const BusLayoutConfiguration*> mActiveBusLayout {nullptr};
+  mutable std::atomic<uint64_t> mActiveBusLayoutEpoch {0};
+  mutable uint32_t mActiveBusLayoutReadDepth = 0; // audio-thread only
+  WDL_Mutex mBusLayoutRetireMutex; // writer-side only; never acquired on the audio thread
+  std::vector<RetiredBusLayoutConfig> mRetiredBusLayoutConfigs;
   std::vector<int> mBusBufferOffsets[2];
   std::atomic<BusLayoutDelayState*> mActiveBusLayoutDelay {nullptr};
   std::atomic<uint64_t> mBusLayoutDelayEpoch {0};
@@ -375,7 +414,7 @@ private:
   /** Current block size (in samples) */
   int mBlockSize = 0;
   /** Current tail size (in samples) */
-  int mTailSize = 0;
+  std::atomic<int> mTailSize {0};
   /** \c true if the plug-in is bypassed */
   /** Host bypass state. AUv2 sets it from the property thread while the render
    * thread reads it; it carries no other data, so relaxed ordering suffices. */

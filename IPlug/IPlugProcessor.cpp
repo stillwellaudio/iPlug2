@@ -85,6 +85,11 @@ IPlugProcessor::~IPlugProcessor()
     delete retired.delay;
   mRetiredLatencyDelays.clear();
 
+  delete mActiveBusLayout.exchange(nullptr, std::memory_order_acq_rel);
+  for (auto& retired : mRetiredBusLayoutConfigs)
+    delete retired.config;
+  mRetiredBusLayoutConfigs.clear();
+
   delete mActiveBusLayoutDelay.exchange(nullptr, std::memory_order_acq_rel);
   for (auto& retired : mRetiredBusLayoutDelays)
     delete retired.state;
@@ -710,8 +715,9 @@ void IPlugProcessor::SetBlockSize(int blockSize)
 
 const LayoutBus* IPlugProcessor::GetActiveBusLayout(ERoute direction, int bus) const
 {
-  if (!mHasActiveBusLayout || bus < 0 || static_cast<size_t>(bus) >= mActiveBusLayout.buses[direction].size()) return nullptr;
-  return &mActiveBusLayout.buses[direction][bus];
+  const auto* active = mActiveBusLayout.load(std::memory_order_acquire);
+  if (!active || bus < 0 || static_cast<size_t>(bus) >= active->buses[direction].size()) return nullptr;
+  return &active->buses[direction][bus];
 }
 
 int IPlugProcessor::GetBusBufferOffset(ERoute direction, int bus) const
@@ -758,13 +764,47 @@ bool IPlugProcessor::CanApplyBusLayout(const BusLayoutConfiguration& candidate) 
   return mBusLayoutsValid && BusLayoutNumericShape(candidate) >= 0 && mBusLayoutPolicy->Accepts(candidate);
 }
 
+void IPlugProcessor::ReclaimRetiredBusLayoutConfigsLocked()
+{
+  if (mRetiredBusLayoutConfigs.empty())
+    return;
+
+  const uint64_t nowEpoch = mActiveBusLayoutEpoch.load(std::memory_order_acquire);
+  size_t keep = 0;
+  for (size_t i = 0; i < mRetiredBusLayoutConfigs.size(); ++i)
+  {
+    if (nowEpoch != mRetiredBusLayoutConfigs[i].epoch)
+      delete mRetiredBusLayoutConfigs[i].config;
+    else
+      mRetiredBusLayoutConfigs[keep++] = mRetiredBusLayoutConfigs[i];
+  }
+  mRetiredBusLayoutConfigs.resize(keep);
+}
+
 bool IPlugProcessor::CommitBusLayout(BusLayoutConfiguration candidate)
 {
   if (!CanApplyBusLayout(candidate)) return false;
   candidate.id = mBusLayoutPolicy->ListedID(candidate);
-  if (mHasActiveBusLayout && mActiveBusLayout == candidate) return true;
-  mActiveBusLayout = std::move(candidate);
-  mHasActiveBusLayout = true;
+  {
+    WDL_MutexLock lock(&mBusLayoutRetireMutex);
+    const BusLayoutConfiguration* current = mActiveBusLayout.load(std::memory_order_acquire);
+    if (current && *current == candidate)
+    {
+      ReclaimRetiredBusLayoutConfigsLocked();
+      return true;
+    }
+    const BusLayoutConfiguration* next = new BusLayoutConfiguration(std::move(candidate));
+    const BusLayoutConfiguration* prev = mActiveBusLayout.exchange(next, std::memory_order_seq_cst);
+    const uint64_t epoch = mActiveBusLayoutEpoch.load(std::memory_order_seq_cst);
+    if (prev)
+    {
+      if ((epoch & 1u) == 0u)
+        delete prev;
+      else
+        mRetiredBusLayoutConfigs.push_back({prev, epoch});
+    }
+    ReclaimRetiredBusLayoutConfigsLocked();
+  }
   ResizeBusLayoutDelay();
   OnBusLayoutChanged();
   return true;
@@ -772,15 +812,20 @@ bool IPlugProcessor::CommitBusLayout(BusLayoutConfiguration candidate)
 
 bool IPlugProcessor::SetBusLayoutActive(ERoute direction, int bus, bool active)
 {
-  if (!GetActiveBusLayout(direction, bus)) return false;
-  auto candidate = mActiveBusLayout;
+  BusLayoutConfiguration candidate;
+  {
+    WDL_MutexLock lock(&mBusLayoutRetireMutex);
+    const BusLayoutConfiguration* current = mActiveBusLayout.load(std::memory_order_acquire);
+    if (!current || bus < 0 || static_cast<size_t>(bus) >= current->buses[direction].size()) return false;
+    candidate = *current;
+  }
   candidate.buses[direction][bus].active = active;
   return CommitBusLayout(std::move(candidate));
 }
 
 bool IPlugProcessor::BeginBusLayoutBlock(int nFrames)
 {
-  if (!mHasActiveBusLayout || nFrames < 0 || nFrames > GetBlockSize()) return false;
+  if (!GetActiveBusLayoutConfiguration() || nFrames < 0 || nFrames > GetBlockSize()) return false;
   for (int d=0; d<2; ++d)
     for (int c=0; c<MaxNChannels(static_cast<ERoute>(d)); ++c)
     {
@@ -875,7 +920,10 @@ void IPlugProcessor::ReclaimRetiredBusLayoutDelaysLocked()
 
 void IPlugProcessor::PassThroughBusLayouts(sample** inputs, sample** outputs, int nFrames, bool delay)
 {
-  if (!mHasActiveBusLayout || nFrames <= 0 || nFrames > GetBlockSize()) return;
+  if (nFrames <= 0 || nFrames > GetBlockSize()) return;
+  ScopedActiveBusLayoutReader layoutGuard(*this);
+  const auto* active = layoutGuard.Get();
+  if (!active) return;
   mBusLayoutDelayEpoch.fetch_add(1, std::memory_order_seq_cst);
   BusLayoutDelayState* delayState = delay ? mActiveBusLayoutDelay.load(std::memory_order_seq_cst) : nullptr;
   const bool delayed = delayState && delayState->latency > 0 && !delayState->data.empty();
@@ -883,8 +931,9 @@ void IPlugProcessor::PassThroughBusLayouts(sample** inputs, sample** outputs, in
   {
     for (size_t b=0; b<mBusBufferOffsets[kOutput].size(); ++b)
     {
-      const auto* output = GetActiveBusLayout(kOutput, static_cast<int>(b));
-      const auto* source = output ? GetActiveBusLayout(kInput, output->bypassInputBus) : nullptr;
+      const auto* output = (b < active->buses[kOutput].size()) ? &active->buses[kOutput][b] : nullptr;
+      const auto* source = (output && output->bypassInputBus >= 0 && static_cast<size_t>(output->bypassInputBus) < active->buses[kInput].size())
+        ? &active->buses[kInput][static_cast<size_t>(output->bypassInputBus)] : nullptr;
       const int outOffset = GetBusBufferOffset(kOutput, static_cast<int>(b));
       const int inOffset = source ? GetBusBufferOffset(kInput, output->bypassInputBus) : -1;
       for (int c=0; c<GetBusBufferCapacity(kOutput, static_cast<int>(b)); ++c)

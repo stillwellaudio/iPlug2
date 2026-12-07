@@ -69,6 +69,16 @@ void TestXDGPaths()
   ExpectEmpty(
     ResolveXDGPath(nullptr, nullptr, ".cache"),
     "missing XDG and HOME");
+  ExpectEqual(
+    ResolveXDGPath("/tmp/xdg/../escape", "/home/tester", ".local/share"),
+    "/home/tester/.local/share",
+    "traversal XDG path falls back to HOME");
+  ExpectEmpty(
+    ResolveXDGPath(nullptr, "/home/tester/../../etc", ".config"),
+    "traversal HOME path rejected");
+  ExpectEmpty(
+    ResolveXDGPath(nullptr, "/home/tester", "../escape"),
+    "traversal fallback relative path rejected");
 }
 
 void TestResourceLookup()

@@ -217,25 +217,30 @@ void IPlugCLAP::SetTailSize(int samples)
   IPlugProcessor::SetTailSize(samples);
   
   if (GetClapHost().canUseTail())
-    mTailUpdate = true;
+    mTailUpdate.store(true, std::memory_order_release);
 }
 
 void IPlugCLAP::SetLatency(int samples)
 {
-  const int requestedLatency = mLatencyUpdate ? mPendingLatency : GetLatency();
+  if (samples < 0)
+    samples = 0;
+
+  const int requestedLatency = mLatencyUpdate.load(std::memory_order_acquire)
+    ? mPendingLatency.load(std::memory_order_relaxed)
+    : GetLatency();
   if (samples == requestedLatency)
     return;
 
-  mPendingLatency = samples;
-  mLatencyUpdate = true;
+  mPendingLatency.store(samples, std::memory_order_relaxed);
+  mLatencyUpdate.store(true, std::memory_order_release);
 
-  if (isActive() && !mLatencyRestartRequested)
+  if (isActive() && !mLatencyRestartRequested.exchange(true, std::memory_order_acq_rel))
   {
     // clap_host_latency::changed() may only be called from within activate(),
     // so record the change and report it on the next activation, requesting a
-    // restart if the plugin is currently active.
-    mLatencyRestartRequested = true;
-    runOnMainThread([this](){ if (!isBeingDestroyed()) GetClapHost().requestRestart(); });
+    // restart via the realtime-safe requestCallback() -> onMainThread() path.
+    mLatencyRestartPending.store(true, std::memory_order_release);
+    GetClapHost().requestCallback();
   }
 }
 
@@ -308,14 +313,15 @@ bool IPlugCLAP::activate(double sampleRate, uint32_t minFrameCount, uint32_t max
   mHostHasTail = GetClapHost().canUseTail();
   mTailCount = 0;
 
-  if (mLatencyUpdate)
+  if (mLatencyUpdate.exchange(false, std::memory_order_acq_rel))
   {
-    const bool changed = mPendingLatency != GetLatency();
-    if (changed)
-      IPlugProcessor::SetLatency(mPendingLatency);
+    const int pendingLatency = mPendingLatency.load(std::memory_order_acquire);
+    mLatencyRestartRequested.store(false, std::memory_order_release);
+    mLatencyRestartPending.store(false, std::memory_order_release);
 
-    mLatencyUpdate = false;
-    mLatencyRestartRequested = false;
+    const bool changed = pendingLatency != GetLatency();
+    if (changed)
+      IPlugProcessor::SetLatency(pendingLatency);
 
     if (changed && GetClapHost().canUseLatency())
       GetClapHost().latencyChanged();
@@ -641,10 +647,9 @@ clap_process_status IPlugCLAP::process(const clap_process* pProcess) noexcept
   ProcessOutputEvents(pProcess->out_events, nFrames);
   
   // Update tail if relevant
-  if (mTailUpdate)
+  if (mTailUpdate.exchange(false, std::memory_order_acq_rel))
   {
     GetClapHost().tailChanged();
-    mTailUpdate = false;
   }
   
   // Local tail handling
@@ -1757,9 +1762,11 @@ void IPlugCLAP::onPosixFd(int fd, clap_posix_fd_flags_t flags) noexcept
 
 #endif
 
-#if defined OS_LINUX
 void IPlugCLAP::onMainThread() noexcept
 {
+  if (mLatencyRestartPending.exchange(false, std::memory_order_acq_rel) && !isBeingDestroyed())
+    GetClapHost().requestRestart();
+#if defined OS_LINUX
 #if defined WEBVIEW_EDITOR_DELEGATE
   mWebViewPending = false;
   if (mGUIOpen)
@@ -1775,8 +1782,8 @@ void IPlugCLAP::onMainThread() noexcept
       CheckLinuxGuiClosed();
     }
 #endif
-}
 #endif
+}
 
 #if defined OS_LINUX && !defined NO_IGRAPHICS
 void IPlugCLAP::CheckLinuxGuiClosed() noexcept

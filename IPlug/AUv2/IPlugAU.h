@@ -98,7 +98,7 @@ private:
   std::vector<std::vector<uint8_t>> mBusLayoutProperties[2];
   std::vector<bool> mBusLayoutIsSet[2];
   bool mPendingBusLayoutsValid = false;
-  bool mBusLayoutRenderCached = false;
+  std::atomic<bool> mBusLayoutRenderCached {false};
   UInt32 mBusLayoutRenderFrames = 0;
 
   enum EAUInputType

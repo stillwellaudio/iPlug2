@@ -391,8 +391,14 @@ void IPlugVST3ProcessorBase::ProcessAudio(ProcessData& data, ProcessSetup& setup
     }
     else
     {
+#ifdef PARAMS_MUTEX
+      mPlug.mParams_mutex.Enter();
+#endif
       if (sampleSize==kSample32) ProcessBuffers(0.f,data.numSamples);
       else ProcessBuffers(0.,data.numSamples);
+#ifdef PARAMS_MUTEX
+      mPlug.mParams_mutex.Leave();
+#endif
     }
     return;
   }

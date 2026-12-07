@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <atomic>
 #include <mutex>
 #include <cstring>
 #include <cstdlib>
@@ -1353,10 +1354,58 @@ void IGraphicsLinux::ResetDrag()
   mDragSupported = false;
 }
 
+namespace {
+
+std::mutex sX11ErrorTrapMutex;
+std::atomic<bool> sX11ErrorOccurred{false};
+
+int IgnoreX11ErrorHandler(Display*, XErrorEvent*)
+{
+  sX11ErrorOccurred.store(true, std::memory_order_relaxed);
+  return 0;
+}
+
+class ScopedX11ErrorTrap
+{
+public:
+  explicit ScopedX11ErrorTrap(Display* display)
+  : mLock(sX11ErrorTrapMutex)
+  , mDisplay(display)
+  {
+    if (mDisplay)
+    {
+      XSync(mDisplay, 0);
+      sX11ErrorOccurred.store(false, std::memory_order_relaxed);
+      mPrevious = XSetErrorHandler(IgnoreX11ErrorHandler);
+    }
+  }
+
+  ~ScopedX11ErrorTrap()
+  {
+    if (mDisplay)
+    {
+      XSync(mDisplay, 0);
+      XSetErrorHandler(mPrevious);
+    }
+  }
+
+  ScopedX11ErrorTrap(const ScopedX11ErrorTrap&) = delete;
+  ScopedX11ErrorTrap& operator=(const ScopedX11ErrorTrap&) = delete;
+
+private:
+  std::unique_lock<std::mutex> mLock;
+  Display* mDisplay = nullptr;
+  XErrorHandler mPrevious = nullptr;
+};
+
+} // namespace
+
 void IGraphicsLinux::RegisterXdndProxyWindows()
 {
   if (!mDisplay || !mPlugWnd || !mXdndAware || !mXdndProxy)
     return;
+
+  ScopedX11ErrorTrap errorTrap(mDisplay);
 
   auto readSingleLongProp = [this](Window w, Atom prop, long& val, Atom& type, int& fmt) -> bool {
     unsigned long nitems = 0, bytesAfter = 0;
@@ -1418,21 +1467,24 @@ void IGraphicsLinux::RestoreParentXdndProperties()
   if (!mDisplay)
     return;
 
-  for (auto it = mXdndPropertyBackups.rbegin(); it != mXdndPropertyBackups.rend(); ++it)
-  {
-    const auto& b = *it;
-    if (b.hadAware)
-      XChangeProperty(mDisplay, b.window, mXdndAware, b.awareType, b.awareFormat, PropModeReplace, reinterpret_cast<const unsigned char*>(&b.awareValue), 1);
-    else
-      XDeleteProperty(mDisplay, b.window, mXdndAware);
-
-    if (b.hadProxy)
-      XChangeProperty(mDisplay, b.window, mXdndProxy, b.proxyType, b.proxyFormat, PropModeReplace, reinterpret_cast<const unsigned char*>(&b.proxyValue), 1);
-    else
-      XDeleteProperty(mDisplay, b.window, mXdndProxy);
-  }
   if (!mXdndPropertyBackups.empty())
+  {
+    ScopedX11ErrorTrap errorTrap(mDisplay);
+    for (auto it = mXdndPropertyBackups.rbegin(); it != mXdndPropertyBackups.rend(); ++it)
+    {
+      const auto& b = *it;
+      if (b.hadAware)
+        XChangeProperty(mDisplay, b.window, mXdndAware, b.awareType, b.awareFormat, PropModeReplace, reinterpret_cast<const unsigned char*>(&b.awareValue), 1);
+      else
+        XDeleteProperty(mDisplay, b.window, mXdndAware);
+
+      if (b.hadProxy)
+        XChangeProperty(mDisplay, b.window, mXdndProxy, b.proxyType, b.proxyFormat, PropModeReplace, reinterpret_cast<const unsigned char*>(&b.proxyValue), 1);
+      else
+        XDeleteProperty(mDisplay, b.window, mXdndProxy);
+    }
     XFlush(mDisplay);
+  }
   mXdndPropertyBackups.clear();
 }
 
@@ -3105,7 +3157,12 @@ void IGraphicsLinux::DispatchX11Events()
               int format = 0;
               unsigned long count = 0, remaining = 0;
               unsigned char* data = nullptr;
-              if (XGetWindowProperty(mDisplay, mDragSource, mXdndTypeList, 0, 1024, 0, XA_ATOM, &type, &format, &count, &remaining, &data) == 0 && type == XA_ATOM && format == 32 && remaining == 0
+              int propStatus = -1;
+              {
+                ScopedX11ErrorTrap errorTrap(mDisplay);
+                propStatus = XGetWindowProperty(mDisplay, mDragSource, mXdndTypeList, 0, 1024, 0, XA_ATOM, &type, &format, &count, &remaining, &data);
+              }
+              if (propStatus == 0 && type == XA_ATOM && format == 32 && remaining == 0
                   && data)
               {
                 const auto* types = reinterpret_cast<const Atom*>(data);
@@ -3146,8 +3203,11 @@ void IGraphicsLinux::DispatchX11Events()
           reply.xclient.data.l[0] = mPlugWnd;
           reply.xclient.data.l[1] = mDragSupported ? 1 : 0;
           reply.xclient.data.l[4] = mDragSupported ? mXdndActionCopy : 0;
-          XSendEvent(mDisplay, mDragSource, 0, NoEventMask, &reply);
-          XFlush(mDisplay);
+          {
+            ScopedX11ErrorTrap errorTrap(mDisplay);
+            XSendEvent(mDisplay, mDragSource, 0, NoEventMask, &reply);
+            XFlush(mDisplay);
+          }
           break;
         }
         if (msg.message_type == mXdndDrop && static_cast<Window>(msg.data.l[0]) == mDragSource)
@@ -3163,7 +3223,10 @@ void IGraphicsLinux::DispatchX11Events()
             reply.xclient.message_type = mXdndFinished;
             reply.xclient.format = 32;
             reply.xclient.data.l[0] = mPlugWnd;
-            XSendEvent(mDisplay, mDragSource, 0, NoEventMask, &reply);
+            {
+              ScopedX11ErrorTrap errorTrap(mDisplay);
+              XSendEvent(mDisplay, mDragSource, 0, NoEventMask, &reply);
+            }
             ResetDrag();
           }
           XFlush(mDisplay);
@@ -3224,6 +3287,7 @@ void IGraphicsLinux::DispatchX11Events()
       reply.xclient.data.l[2] = accepted ? mXdndActionCopy : 0;
       if (mDisplay && mPlugWnd == targetWindow)
       {
+        ScopedX11ErrorTrap errorTrap(mDisplay);
         XSendEvent(mDisplay, dragSource, 0, NoEventMask, &reply);
         XFlush(mDisplay);
       }

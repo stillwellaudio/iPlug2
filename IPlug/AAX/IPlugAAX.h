@@ -145,9 +145,9 @@ private:
   bool mBypassFadeToDry = false;
   int mBypassFadePos = 0;
   int mBypassFadeLength = 0;
-  bool mEffectInitialized = false;
-  bool mHasPendingLatencyRequest = false;
-  int mPendingLatencyRequest = 0;
+  std::atomic<bool> mEffectInitialized {false};
+  std::atomic<bool> mHasPendingLatencyRequest {false};
+  std::atomic<int> mPendingLatencyRequest {0};
 };
 
 IPlugAAX* MakePlug(const InstanceInfo& info);

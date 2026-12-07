@@ -137,9 +137,11 @@ private:
   HWND mMainWnd = nullptr;
   WNDPROC mDefEditProc = nullptr;
   HFONT mEditFont = nullptr;
+  class FileDropTarget;
   DWORD mPID = 0;
   bool mOleInitialized = false;
   bool mOleDropTargetRegistered = false;
+  FileDropTarget* mDropTarget = nullptr;
 
   void StartVBlankThread(HWND hWnd);
   void StopVBlankThread();

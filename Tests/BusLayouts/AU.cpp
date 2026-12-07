@@ -2,9 +2,11 @@
 #include "IPlugAU_BusLayout.h"
 #include "RealtimeGuard.h"
 #include "AUPartitionPolicy.h"
+#include <atomic>
 #include <cstdlib>
 #include <iostream>
 #include <limits>
+#include <thread>
 using namespace iplug;
 #define CHECK(x) do { if (!(x)) { std::cerr << __LINE__ << ": " << #x << '\n'; std::abort(); } } while (0)
 static const BusLayoutPolicy* sPolicy=nullptr;
@@ -267,6 +269,139 @@ static void PartitionAdvertisementTest()
   std::cout<<"AU main-pair capability metadata matches fixed auxiliary partitions and grows after topology selection\n";
 }
 
+static void ConcurrentLayoutSwitchAndCapTest()
+{
+  // F1 regression: concurrent same-width AudioChannelLayout updates on the property
+  // thread while RenderBusLayouts runs on the audio thread must be UAF-free and race-free.
+  {
+    BusLayoutPolicy policy;
+    policy.defaultID = 1;
+    policy.capacities[0] = {4};
+    policy.capacities[1] = {4};
+    const auto quad = NativeLayout(kAudioChannelLayoutTag_Quadraphonic);
+    const auto discrete4 = BusLayout::Discrete(4);
+    for (int i = 0; i < 2; ++i)
+    {
+      BusLayoutConfiguration c;
+      c.id = static_cast<uint32_t>(i + 1);
+      for (int d = 0; d < 2; ++d)
+      {
+        LayoutBus bus;
+        bus.id = d + 1;
+        bus.role = BusRole::Main;
+        bus.layout = (i == 0) ? quad : discrete4;
+        bus.bypassInputBus = d ? 0 : -1;
+        c.buses[d].push_back(bus);
+      }
+      policy.configurations.push_back(c);
+    }
+    policy.accept = [](const BusLayoutConfiguration& c) {
+      return c.buses[0].size() == 1 && c.buses[1].size() == 1 &&
+             c.buses[0][0].layout.NChannels() == 4 && c.buses[1][0].layout.NChannels() == 4;
+    };
+    sPolicy = &policy;
+    sShape = "4-4";
+
+    auto* factory = IPlugAUFactory<Probe, false>::Factory(nullptr);
+    CHECK(factory->Open(factory, nullptr) == noErr);
+    const auto set = reinterpret_cast<OSStatus(*)(void*, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void*, UInt32)>(factory->Lookup(kAudioUnitSetPropertySelect));
+    const auto initialize = reinterpret_cast<OSStatus(*)(void*)>(factory->Lookup(kAudioUnitInitializeSelect));
+    const auto uninitialize = reinterpret_cast<OSStatus(*)(void*)>(factory->Lookup(kAudioUnitUninitializeSelect));
+    const auto render = reinterpret_cast<OSStatus(*)(void*, AudioUnitRenderActionFlags*, const AudioTimeStamp*, UInt32, UInt32, AudioBufferList*)>(factory->Lookup(kAudioUnitRenderSelect));
+
+    auto inputCb = [](void*, AudioUnitRenderActionFlags*, const AudioTimeStamp*, UInt32, UInt32 frames, AudioBufferList* list) -> OSStatus {
+      for (UInt32 c = 0; c < list->mNumberBuffers; ++c)
+      {
+        auto* dst = static_cast<float*>(list->mBuffers[c].mData);
+        for (UInt32 f = 0; f < frames; ++f) dst[f] = float(c + 1);
+      }
+      return noErr;
+    };
+    AURenderCallbackStruct cb{inputCb, nullptr};
+    CHECK(set(factory, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input, 0, &cb, sizeof(cb)) == noErr);
+    CHECK(initialize(factory) == noErr);
+
+    std::vector<uint8_t> quadBytes, discreteBytes;
+    CHECK(aulayouts::ToNative(quad, quadBytes));
+    CHECK(aulayouts::ToNative(discrete4, discreteBytes));
+
+    std::atomic<bool> stop{false};
+    std::thread renderThread([&]() {
+      struct List { UInt32 count; AudioBuffer buffers[4]; } output{};
+      float samples[4][16]{};
+      output.count = 4;
+      for (UInt32 c = 0; c < 4; ++c)
+      {
+        output.buffers[c].mNumberChannels = 1;
+        output.buffers[c].mDataByteSize = sizeof(samples[c]);
+        output.buffers[c].mData = samples[c];
+      }
+      for (int i = 0; i < 4000; ++i)
+      {
+        AudioTimeStamp time{};
+        time.mFlags = kAudioTimeStampSampleTimeValid;
+        time.mSampleTime = static_cast<Float64>(i * 16);
+        AudioUnitRenderActionFlags flags = 0;
+        realtimecheck::Scope guard;
+        CHECK(render(factory, &flags, &time, 0, 16, reinterpret_cast<AudioBufferList*>(&output)) == noErr);
+        for (UInt32 c = 0; c < 4; ++c)
+          CHECK(samples[c][0] == float(c + 1));
+      }
+      stop.store(true, std::memory_order_release);
+    });
+
+    int flip = 0;
+    while (!stop.load(std::memory_order_acquire))
+    {
+      const auto& bytes = (flip++ & 1) ? discreteBytes : quadBytes;
+      CHECK(set(factory, kAudioUnitProperty_AudioChannelLayout, kAudioUnitScope_Input, 0, bytes.data(), static_cast<UInt32>(bytes.size())) == noErr);
+    }
+    renderThread.join();
+
+    CHECK(uninitialize(factory) == noErr);
+    CHECK(factory->Close(factory) == noErr);
+    sPolicy = nullptr;
+  }
+
+  // F2 regression: AudioChannelLayout exceeding AU_MAX_IO_CHANNELS (128) must be
+  // rejected even when bus capacity > 128 and policy.accept is set.
+  {
+    BusLayoutPolicy policy;
+    policy.defaultID = 1;
+    policy.capacities[0] = {144};
+    policy.capacities[1] = {144};
+    BusLayoutConfiguration c;
+    c.id = 1;
+    for (int d = 0; d < 2; ++d)
+    {
+      LayoutBus bus;
+      bus.id = d + 1;
+      bus.role = BusRole::Main;
+      bus.layout = BusLayout::Discrete(2);
+      bus.bypassInputBus = d ? 0 : -1;
+      c.buses[d].push_back(bus);
+    }
+    policy.configurations = {c};
+    policy.accept = [](const BusLayoutConfiguration&) { return true; };
+    sPolicy = &policy;
+    sShape = "2-2 144-144";
+
+    auto* factory = IPlugAUFactory<Probe, false>::Factory(nullptr);
+    CHECK(factory->Open(factory, nullptr) == noErr);
+    const auto set = reinterpret_cast<OSStatus(*)(void*, AudioUnitPropertyID, AudioUnitScope, AudioUnitElement, const void*, UInt32)>(factory->Lookup(kAudioUnitSetPropertySelect));
+
+    AudioChannelLayout wide{};
+    wide.mChannelLayoutTag = kAudioChannelLayoutTag_DiscreteInOrder | 144;
+    CHECK(set(factory, kAudioUnitProperty_AudioChannelLayout, kAudioUnitScope_Input, 0, &wide, aulayouts::kHeaderSize) == kAudioUnitErr_InvalidPropertyValue);
+    CHECK(set(factory, kAudioUnitProperty_AudioChannelLayout, kAudioUnitScope_Output, 0, &wide, aulayouts::kHeaderSize) == kAudioUnitErr_InvalidPropertyValue);
+
+    CHECK(factory->Close(factory) == noErr);
+    sPolicy = nullptr;
+  }
+
+  std::cout << "AU concurrent active layout switch and >128-channel rejection passed\n";
+}
+
 int main()
 {
   const AudioChannelLayoutTag namedTags[]={
@@ -323,5 +458,6 @@ int main()
   WideAdapterTest(renderLayouts);
   PartitionAdvertisementTest();
   StrictWidthAdvertisementTest();
+  ConcurrentLayoutSwitchAndCapTest();
   std::cout << "AU mapping passed\n";
 }
