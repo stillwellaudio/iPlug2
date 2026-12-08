@@ -12,6 +12,7 @@
 #include <unistd.h>
 #include <sys/time.h>
 #include <sys/wait.h>
+#include <algorithm>
 #include <atomic>
 #include <mutex>
 #include <cstring>

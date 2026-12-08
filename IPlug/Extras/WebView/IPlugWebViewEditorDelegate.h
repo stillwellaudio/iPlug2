@@ -29,6 +29,8 @@
 
 #pragma once
 
+#include <limits>
+#include <string>
 #include "IPlugEditorDelegate.h"
 #include "IPlugWebView.h"
 #include "wdl_base64.h"

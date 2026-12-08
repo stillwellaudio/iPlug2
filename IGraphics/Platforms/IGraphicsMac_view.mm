@@ -14,6 +14,7 @@
 #import <Metal/Metal.h>
 #endif
 
+#include <vector>
 #include "wdlutf8.h"
 
 #import "IGraphicsMac_view.h"

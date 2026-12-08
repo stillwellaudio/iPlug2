@@ -8,6 +8,9 @@
  ==============================================================================
 */
 
+#include <algorithm>
+#include <limits>
+#include <vector>
 #include "IGraphics.h"
 
 #define NANOSVG_IMPLEMENTATION

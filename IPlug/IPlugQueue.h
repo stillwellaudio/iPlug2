@@ -17,6 +17,7 @@
 
 #include <atomic>
 #include <cstddef>
+#include <limits>
 
 #include "heapbuf.h"
 

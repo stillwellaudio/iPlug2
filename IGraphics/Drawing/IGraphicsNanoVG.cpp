@@ -9,6 +9,8 @@
 */
 
 #include <cmath>
+#include <limits>
+#include <memory>
 
 #include "IGraphicsNanoVG.h"
 #include "ITextEntryControl.h"

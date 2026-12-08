@@ -14,6 +14,8 @@
  * @ingroup SpecialControls
 */
 
+#include <algorithm>
+#include <string>
 #include "ITextEntryControl.h"
 #include "IPlugPlatform.h"
 #include "IPlugUtilities.h"

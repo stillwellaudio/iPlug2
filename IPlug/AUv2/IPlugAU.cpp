@@ -9,6 +9,7 @@
 */
 
 #include <algorithm>
+#include <limits>
 #include <CoreMIDI/CoreMIDI.h>
 
 #include "heapbuf.h"

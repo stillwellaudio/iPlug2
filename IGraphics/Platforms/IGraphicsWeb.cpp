@@ -13,6 +13,7 @@
 #include <cstring>
 #include <cstdio>
 #include <cstdint>
+#include <memory>
 #include <strings.h>
 #include <string>
 #include <vector>

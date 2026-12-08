@@ -29,6 +29,7 @@
 
 #include "IPlugWebView.h"
 #include "IPlugPaths.h"
+#include <memory>
 #include <string>
 #include <windows.h>
 #include <wininet.h>

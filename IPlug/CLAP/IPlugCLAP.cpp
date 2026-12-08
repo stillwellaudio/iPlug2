@@ -11,6 +11,7 @@
 #include <algorithm>
 #include <cstdio>
 #include <climits>
+#include <limits>
 #include <clap/factory/preset-discovery.h>
 
 #include "IPlugCLAP.h"

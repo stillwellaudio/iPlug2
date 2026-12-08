@@ -9,6 +9,8 @@
 */
 
 
+#include <string>
+#include <vector>
 #include <Shlobj.h>
 #include <commctrl.h>
 

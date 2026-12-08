@@ -21,6 +21,7 @@
 
 #include "IPlugPlatform.h"
 #include "IPlugQueue.h"
+#include <algorithm>
 #include <array>
 
 #if defined OS_IOS || defined OS_MAC

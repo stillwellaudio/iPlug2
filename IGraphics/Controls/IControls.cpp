@@ -14,6 +14,7 @@
  * @ingroup Controls
  */
 
+#include <algorithm>
 #include "IControls.h"
 
 using namespace iplug;

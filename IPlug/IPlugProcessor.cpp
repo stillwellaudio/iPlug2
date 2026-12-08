@@ -13,6 +13,7 @@
  * @brief IPlugProcessor implementation.
  */
 
+#include <limits>
 #include "IPlugProcessor.h"
 
 #ifdef OS_WIN

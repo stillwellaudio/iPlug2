@@ -9,6 +9,7 @@
 */
 
 #include <cstdio>
+#include <limits>
 #include "IPlugVST2.h"
 #include "IPlugPluginBase.h"
 

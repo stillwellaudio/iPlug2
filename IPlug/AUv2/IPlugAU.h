@@ -23,6 +23,7 @@
 #include <AudioToolbox/AudioUnitUtilities.h>
 #include <AvailabilityMacros.h>
 
+#include <atomic>
 #include "IPlugAPIBase.h"
 #include "IPlugProcessor.h"
 

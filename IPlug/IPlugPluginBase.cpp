@@ -17,7 +17,10 @@
 #include "wdlendian.h"
 #include "wdl_base64.h"
 
+#include <climits>
 #include <cmath>
+#include <limits>
+#include <vector>
 
 using namespace iplug;
 
