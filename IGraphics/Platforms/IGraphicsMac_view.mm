@@ -460,7 +460,7 @@ id IGraphicsAccessibilityMac::HitTest(NSPoint point)
   self.wantsLayer = YES;
   self.layer.opaque = YES;
   self.layerContentsRedrawPolicy = NSViewLayerContentsRedrawDuringViewResize;
-  [self registerForDraggedTypes:[NSArray arrayWithObjects: NSFilenamesPboardType, nil]];
+  [self registerForDraggedTypes:@[NSPasteboardTypeFileURL, NSFilenamesPboardType]];
   
   #if defined IGRAPHICS_METAL || defined IGRAPHICS_GLES2 || defined IGRAPHICS_GLES3
   CAMetalLayer* mtlLayer = (CAMetalLayer*) self.layer;
@@ -1872,14 +1872,33 @@ static const CGFloat kStwTooltipMaxWidth = 280.0;
   (void) pControl;
 }
 
+static BOOL CanReadDraggedFileURLs(NSPasteboard* pPasteBoard)
+{
+  if (!pPasteBoard)
+    return NO;
+
+  if ([pPasteBoard canReadObjectForClasses:@[[NSURL class]]
+                                   options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}])
+    return YES;
+
+  return [[pPasteBoard types] containsObject:NSFilenamesPboardType];
+}
+
 - (NSDragOperation) draggingEntered: (id<NSDraggingInfo>) sender
 {
-  NSPasteboard *pPasteBoard = [sender draggingPasteboard];
+  return CanReadDraggedFileURLs([sender draggingPasteboard])
+    ? NSDragOperationGeneric
+    : NSDragOperationNone;
+}
 
-  if ([[pPasteBoard types] containsObject:NSFilenamesPboardType])
-    return NSDragOperationGeneric;
-  else
-    return NSDragOperationNone;
+- (NSDragOperation) draggingUpdated: (id<NSDraggingInfo>) sender
+{
+  return [self draggingEntered:sender];
+}
+
+- (BOOL) prepareForDragOperation: (id<NSDraggingInfo>) sender
+{
+  return CanReadDraggedFileURLs([sender draggingPasteboard]);
 }
 
 - (BOOL) performDragOperation: (id<NSDraggingInfo>) sender
@@ -1888,50 +1907,66 @@ static const CGFloat kStwTooltipMaxWidth = 280.0;
     return NO;
 
   NSPasteboard* pPasteBoard = [sender draggingPasteboard];
+  std::vector<std::string> ownedPaths;
 
-  if ([[pPasteBoard types] containsObject:NSFilenamesPboardType])
+  NSArray* pURLs = [pPasteBoard readObjectsForClasses:@[[NSURL class]]
+                                              options:@{NSPasteboardURLReadingFileURLsOnlyKey: @YES}];
+  for (id obj in pURLs)
+  {
+    if ([obj isKindOfClass:[NSURL class]])
+    {
+      NSURL* pURL = (NSURL*) obj;
+      NSURL* pFilePathURL = [pURL filePathURL] ?: pURL;
+      NSString* pPath = [pFilePathURL path];
+      if ([pPath length] > 0)
+      {
+        const char* fsPath = [pPath fileSystemRepresentation];
+        if (fsPath && fsPath[0] != '\0')
+          ownedPaths.emplace_back(fsPath);
+      }
+    }
+  }
+
+  if (ownedPaths.empty() && [[pPasteBoard types] containsObject:NSFilenamesPboardType])
   {
     id propList = [pPasteBoard propertyListForType:NSFilenamesPboardType];
-    if (![propList isKindOfClass:[NSArray class]])
-      return NO;
-
-    NSArray* pFiles = (NSArray*) propList;
-    NSPoint point = [sender draggingLocation];
-    NSPoint relativePoint = [self convertPoint: point fromView:nil];
-
-    const float scale = mGraphics->GetDrawScale();
-    if (scale <= 0.f)
-      return NO;
-
-    const float x = relativePoint.x / scale;
-    const float y = relativePoint.y / scale;
-    if ([pFiles count] == 1)
+    if ([propList isKindOfClass:[NSArray class]])
     {
-      id pFirstObj = [pFiles firstObject];
-      if ([pFirstObj isKindOfClass:[NSString class]])
+      for (id obj in (NSArray*) propList)
       {
-        const char* path = [(NSString*) pFirstObj UTF8String];
-        if (path)
-          mGraphics->OnDrop(path, x, y);
-      }
-    }
-    else if ([pFiles count] > 1)
-    {
-      std::vector<const char*> paths;
-      paths.reserve([pFiles count]);
-      for (NSUInteger i = 0; i < [pFiles count]; i++)
-      {
-        id pObj = [pFiles objectAtIndex: i];
-        if ([pObj isKindOfClass:[NSString class]])
+        if ([obj isKindOfClass:[NSString class]])
         {
-          const char* path = [(NSString*) pObj UTF8String];
-          if (path)
-            paths.push_back(path);
+          const char* path = [(NSString*) obj fileSystemRepresentation];
+          if (path && path[0] != '\0')
+            ownedPaths.emplace_back(path);
         }
       }
-      if (!paths.empty())
-        mGraphics->OnDropMultiple(paths, x, y);
     }
+  }
+
+  if (ownedPaths.empty())
+    return NO;
+
+  NSPoint point = [sender draggingLocation];
+  NSPoint relativePoint = [self convertPoint: point fromView:nil];
+
+  const float scale = mGraphics->GetDrawScale();
+  if (scale <= 0.f)
+    return NO;
+
+  const float x = relativePoint.x / scale;
+  const float y = relativePoint.y / scale;
+  if (ownedPaths.size() == 1)
+  {
+    mGraphics->OnDrop(ownedPaths[0].c_str(), x, y);
+  }
+  else
+  {
+    std::vector<const char*> paths;
+    paths.reserve(ownedPaths.size());
+    for (const auto& path : ownedPaths)
+      paths.push_back(path.c_str());
+    mGraphics->OnDropMultiple(paths, x, y);
   }
   return YES;
 }

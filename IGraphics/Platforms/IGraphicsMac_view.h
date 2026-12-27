@@ -231,6 +231,8 @@ END_IPLUG_NAMESPACE
 - (void) updateTooltipHoverAtPoint: (NSPoint) viewPoint;
 //drag-and-drop
 - (NSDragOperation) draggingEntered: (id <NSDraggingInfo>) sender;
+- (NSDragOperation) draggingUpdated: (id <NSDraggingInfo>) sender;
+- (BOOL) prepareForDragOperation: (id<NSDraggingInfo>) sender;
 - (BOOL) performDragOperation: (id<NSDraggingInfo>) sender;
 - (NSDragOperation)draggingSession:(NSDraggingSession*) session sourceOperationMaskForDraggingContext:(NSDraggingContext)context;
 
