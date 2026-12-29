@@ -2742,6 +2742,12 @@ OSStatus IPlugAU::DoSysEx(IPlugAU* _this, const UInt8* inData, UInt32 inLength)
     return badComponentSelector;
 }
 
+static bool BusLayoutElementCountWritable(const BusLayoutPolicy* policy, int d, size_t current)
+{
+  return std::any_of(policy->configurations.begin(), policy->configurations.end(),
+    [d, current](const BusLayoutConfiguration& c) { return c.buses[d].size() != current; });
+}
+
 OSStatus IPlugAU::GetBusLayoutProperty(AudioUnitPropertyID prop, AudioUnitScope scope, AudioUnitElement element,
                                       UInt32* size, Boolean* writable, void* data)
 {
@@ -2774,7 +2780,9 @@ OSStatus IPlugAU::GetBusLayoutProperty(AudioUnitPropertyID prop, AudioUnitScope 
   else if (prop==kAudioUnitProperty_ElementCount)
   {
     if (element) return kAudioUnitErr_InvalidElement;
-    const UInt32 count=static_cast<UInt32>(mPendingBusLayouts.buses[d].size());
+    const size_t current=mPendingBusLayouts.buses[d].size();
+    *writable=BusLayoutElementCountWritable(GetBusLayoutPolicy(),d,current);
+    const UInt32 count=static_cast<UInt32>(current);
     bytes.resize(sizeof(count)); std::memcpy(bytes.data(),&count,sizeof(count));
   }
   else
@@ -2818,12 +2826,20 @@ OSStatus IPlugAU::SetBusLayoutProperty(AudioUnitPropertyID prop, AudioUnitScope 
                                       UInt32 size, const void* data)
 {
   if (!mPendingBusLayoutsValid) return kAudioUnitErr_InvalidPropertyValue;
+  if (prop==kAudioUnitProperty_ElementCount && scope==kAudioUnitScope_Global)
+  {
+    if (element) return kAudioUnitErr_InvalidElement;
+    return kAudioUnitErr_PropertyNotWritable;
+  }
   if (scope!=kAudioUnitScope_Input && scope!=kAudioUnitScope_Output) return kAudioUnitErr_InvalidScope;
   const int d=scope==kAudioUnitScope_Output;
-  if (mActive && prop!=kAudioUnitProperty_AudioChannelLayout) return kAudioUnitErr_Initialized;
   if (prop==kAudioUnitProperty_ElementCount)
   {
-    if (element || !data || size!=sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
+    if (element) return kAudioUnitErr_InvalidElement;
+    if (!BusLayoutElementCountWritable(GetBusLayoutPolicy(),d,mPendingBusLayouts.buses[d].size()))
+      return kAudioUnitErr_PropertyNotWritable;
+    if (mActive) return kAudioUnitErr_Initialized;
+    if (!data || size!=sizeof(UInt32)) return kAudioUnitErr_InvalidPropertyValue;
     UInt32 count; std::memcpy(&count,data,sizeof(count));
     if (count==mPendingBusLayouts.buses[d].size()) return noErr;
     const BusLayoutConfiguration* source=nullptr;
@@ -2848,6 +2864,7 @@ OSStatus IPlugAU::SetBusLayoutProperty(AudioUnitPropertyID prop, AudioUnitScope 
     InformListeners(kAudioUnitProperty_SupportedChannelLayoutTags,kAudioUnitScope_Output);
     return noErr;
   }
+  if (mActive && prop!=kAudioUnitProperty_AudioChannelLayout) return kAudioUnitErr_Initialized;
   if (element>=mPendingBusLayouts.buses[d].size()) return kAudioUnitErr_InvalidElement;
   auto* bus=GetBus(scope,element);
   if (prop==kAudioUnitProperty_StreamFormat)
