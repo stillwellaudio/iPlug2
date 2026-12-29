@@ -56,6 +56,8 @@ static void AdapterTest()
   CHECK(capabilities[0].inChannels==4 && capabilities[0].outChannels==4);
 
   CHECK(getInfo(factory,kAudioUnitProperty_AudioChannelLayout,kAudioUnitScope_Input,0,&size,&writable)==noErr && writable && size==aulayouts::kHeaderSize);
+  CHECK(getInfo(factory,kAudioUnitProperty_ElementCount,kAudioUnitScope_Input,0,&size,&writable)==noErr && !writable && size==sizeof(UInt32));
+  CHECK(getInfo(factory,kAudioUnitProperty_ElementCount,kAudioUnitScope_Output,0,&size,&writable)==noErr && !writable && size==sizeof(UInt32));
   std::vector<uint8_t> bytes(size,0xa5);UInt32 shortSize=size-1;
   CHECK(get(factory,kAudioUnitProperty_AudioChannelLayout,kAudioUnitScope_Input,0,bytes.data(),&shortSize)==kAudioUnitErr_InvalidPropertyValue && bytes[0]==0xa5);
   CHECK(initialize(factory)==noErr && plug->changes==1);
@@ -233,6 +235,9 @@ static void PartitionAdvertisementTest()
     std::vector<AUChannelInfo> result(size/sizeof(AUChannelInfo));CHECK(get(factory,kAudioUnitProperty_SupportedNumChannels,kAudioUnitScope_Global,0,result.data(),&size)==noErr);return result;
   };
   auto initial=widths();CHECK(initial.size()==2 && initial[0].inChannels==1 && initial[0].outChannels==1 && initial[1].inChannels==2 && initial[1].outChannels==2);
+  {UInt32 ecSize=0;Boolean ecWritable=false;
+    CHECK(getInfo(factory,kAudioUnitProperty_ElementCount,kAudioUnitScope_Input,0,&ecSize,&ecWritable)==noErr && ecWritable && ecSize==sizeof(UInt32));
+    CHECK(getInfo(factory,kAudioUnitProperty_ElementCount,kAudioUnitScope_Output,0,&ecSize,&ecWritable)==noErr && !ecWritable && ecSize==sizeof(UInt32));}
   // auval changes the main pair while preserving the default auxiliary width.
   for (const auto& pair:initial)
   {
@@ -257,6 +262,7 @@ static void PartitionAdvertisementTest()
   auto narrower=widths();CHECK(narrower.size()==3 && narrower.back().inChannels==3 && narrower.back().outChannels==3);
   CHECK(notifications.widths==1 && notifications.inputTags==1 && notifications.outputTags==1);
   UInt32 count=1;CHECK(set(factory,kAudioUnitProperty_ElementCount,kAudioUnitScope_Input,0,&count,sizeof(count))==noErr);
+  {UInt32 ecSize=0;Boolean ecWritable=false;CHECK(getInfo(factory,kAudioUnitProperty_ElementCount,kAudioUnitScope_Input,0,&ecSize,&ecWritable)==noErr && ecWritable);}
   CHECK(notifications.widths==2 && notifications.inputTags==2 && notifications.outputTags==2);
   CHECK(set(factory,kAudioUnitProperty_ElementCount,kAudioUnitScope_Input,0,&count,sizeof(count))==noErr);
   CHECK(notifications.widths==2 && notifications.inputTags==2 && notifications.outputTags==2);

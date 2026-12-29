@@ -2774,7 +2774,10 @@ OSStatus IPlugAU::GetBusLayoutProperty(AudioUnitPropertyID prop, AudioUnitScope 
   else if (prop==kAudioUnitProperty_ElementCount)
   {
     if (element) return kAudioUnitErr_InvalidElement;
-    const UInt32 count=static_cast<UInt32>(mPendingBusLayouts.buses[d].size());
+    const size_t current=mPendingBusLayouts.buses[d].size();
+    *writable=std::any_of(GetBusLayoutPolicy()->configurations.begin(),GetBusLayoutPolicy()->configurations.end(),
+      [d,current](const BusLayoutConfiguration& c) {return c.buses[d].size()!=current;});
+    const UInt32 count=static_cast<UInt32>(current);
     bytes.resize(sizeof(count)); std::memcpy(bytes.data(),&count,sizeof(count));
   }
   else
