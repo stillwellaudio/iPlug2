@@ -197,7 +197,7 @@ public:
     return parameter ? parameter->getNormalized() : 0.0;
   }
     
-  bool SetParamNormalized(IPlugAPIBase* pPlug, Steinberg::Vst::ParamID tag, Steinberg::Vst::ParamValue value)
+  bool SetParamNormalized(IPlugAPIBase* pPlug, Steinberg::Vst::ParamID tag, Steinberg::Vst::ParamValue value, Steinberg::Vst::IComponentHandler* pHandler = nullptr)
   {
     if (!SetVST3ParamNormalized(tag, value))
       return false;
@@ -208,7 +208,21 @@ public:
       {
         case kPresetParam:
         {
-          pPlug->RestorePreset(std::round((pPlug->NPresets() - 1) * value));
+          const int nPresets = pPlug->NPresets();
+          if (nPresets > 0)
+          {
+            const int idx = nPresets > 1 ? static_cast<int>(std::round((nPresets - 1) * value)) : 0;
+            if (pPlug->RestorePreset(idx))
+            {
+              for (int i = 0; i < pPlug->NParams(); i++)
+              {
+                if (auto* pParameter = mParameters.getParameter(i))
+                  pParameter->setNormalized(pPlug->GetParam(i)->GetNormalized());
+              }
+              if (pHandler)
+                pHandler->restartComponent(Steinberg::Vst::kParamValuesChanged);
+            }
+          }
           break;
         }
         default:
