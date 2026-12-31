@@ -211,7 +211,7 @@ ParamValue PLUGIN_API IPlugVST3::getParamNormalized(ParamID tag)
 
 tresult PLUGIN_API IPlugVST3::setParamNormalized(ParamID tag, ParamValue value)
 {
-  if (IPlugVST3ControllerBase::SetParamNormalized(this, tag, value))
+  if (IPlugVST3ControllerBase::SetParamNormalized(this, tag, value, componentHandler))
     return kResultTrue;
   else
     return kResultFalse;
