@@ -1707,13 +1707,43 @@ static const CGFloat kStwTooltipMaxWidth = 280.0;
 
   if (@available(macOS 10.14, *))
   {
-    [mTooltipPanel setAppearance:[self effectiveAppearance]];
-    NSColor* bg = [[NSColor windowBackgroundColor] colorWithAlphaComponent:0.96];
-    NSColor* border = [[NSColor separatorColor] colorWithAlphaComponent:0.9];
-    NSColor* fg = [NSColor labelColor];
-    [mTooltipPanel.contentView.layer setBackgroundColor:bg.CGColor];
-    [mTooltipPanel.contentView.layer setBorderColor:border.CGColor];
-    [mTooltipLabel setTextColor:fg];
+    // Dynamic NSColor.CGColor resolves against the thread's current drawing
+    // appearance, not mTooltipPanel.appearance. In hosts whose window
+    // appearance differs from the system/default appearance (e.g. dark Pro Tools
+    // windows on light macOS), resolving bg.CGColor outside the view's
+    // effectiveAppearance produces a light background with dark-mode white text.
+    NSAppearance* appearance = [self effectiveAppearance] ?: [NSApp effectiveAppearance];
+    [mTooltipPanel setAppearance:appearance];
+
+    void (^applyColors)(void) = ^{
+      NSColor* bg = [[NSColor windowBackgroundColor] colorWithAlphaComponent:0.96];
+      NSColor* border = [[NSColor separatorColor] colorWithAlphaComponent:0.25];
+      CGColorRef fgCG = [NSColor labelColor].CGColor;
+      NSColor* fg = fgCG ? [NSColor colorWithCGColor:fgCG] : [NSColor labelColor];
+      [mTooltipPanel.contentView.layer setBackgroundColor:bg.CGColor];
+      [mTooltipPanel.contentView.layer setBorderColor:border.CGColor];
+      [mTooltipLabel setTextColor:fg];
+    };
+
+    if (!appearance)
+    {
+      applyColors();
+    }
+    else if (@available(macOS 11.0, *))
+    {
+      [appearance performAsCurrentDrawingAppearance:applyColors];
+    }
+    else
+    {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+      NSAppearance* prevAppearance = [[NSAppearance currentAppearance] retain];
+      [NSAppearance setCurrentAppearance:appearance];
+      applyColors();
+      [NSAppearance setCurrentAppearance:prevAppearance];
+      [prevAppearance release];
+#pragma clang diagnostic pop
+    }
   }
   else
   {
